@@ -1,0 +1,87 @@
+/// Laying text out in terminal cells.
+namespace snav
+
+/// One character as drawn, with what it is.
+@derive(Copy)
+pub struct Glyph { pub c: std.text.Char, pub paint: Paint }
+
+/// `text` as it is drawn: tabs become four spaces, line breaks go, and other control characters,
+/// which could steer the terminal, become `�`. `paints` has one entry per byte, or none.
+pub fn glyphs(text: [u8], paints: [Paint]) -> Vec<Glyph> {
+    let out: Vec<Glyph> = Vec.with_capacity(text.len)
+    let at: u64 = 0
+    while at < text.len {
+        let (c, len) = char_at(text, at)
+        let paint: Paint = if at < paints.len { paints[at] } else { .Plain }
+        if c == '\t' {
+            for _ in 0u64..4u64 { out.push(Glyph { c: ' ', paint }) }
+        } else if c == '\n' {
+            out.push(Glyph { c: ' ', paint })
+        } else if c != '\r' {
+            let is_control = !is_scalar(c) || c < 0x20 || (c >= 0x7f && c < 0xa0)
+            out.push(Glyph { c: if is_control { std.text.Char(0xfffd) } else { std.text.Char(c) }, paint })
+        }
+        at += len
+    }
+    out
+}
+
+priv fn width_of(gs: [Glyph]) -> u64 {
+    let n: u64 = 0
+    for g in gs { n += std.text.char_width(g.c) }
+    n
+}
+
+/// Shortens `gs` to `width` cells, ending in `...` where there is room for it.
+pub fn fit(mut gs: Vec<Glyph>, width: u64) {
+    if width_of(gs) <= width { return }
+    let dots: u64 = if width > 3 { 3 } else { 0 }
+    let used: u64 = 0
+    let keep: u64 = 0
+    while keep < gs.len() && used + std.text.char_width(gs[keep].c) <= width - dots {
+        used += std.text.char_width(gs[keep].c)
+        keep += 1
+    }
+    gs.truncate(keep)
+    for _ in 0..dots { gs.push(Glyph { c: std.text.Char('.'), paint: .Plain }) }
+}
+
+/// `text` shortened to `width` cells.
+pub fn fit_text(text: str, width: u64) -> str {
+    let gs = glyphs(text, [])
+    fit(mut gs, width)
+    glyph_text(gs)
+}
+
+pub fn glyph_text(gs: [Glyph]) -> str {
+    let out = std.text.with_capacity(gs.len)
+    for g in gs { out.push_char(g.c) }
+    out
+}
+
+/// One row of the screen being written.
+pub struct Row {
+    pub bytes: std.bytes.Bytes,
+    pub width: u64,
+    priv look: Option<Look>,
+}
+
+pub fn Row.new() -> Row { Row { bytes: std.bytes.Bytes.new(), width: 0, look: .None } }
+
+pub fn Row.put_glyph(mut r: Row, theme: Theme, c: std.text.Char, look: Look) {
+    if r.look != .Some(look) {
+        theme.push_look(mut r.bytes, look)
+        r.look = .Some(look)
+    }
+    r.bytes.push_scalar(c)
+    r.width += std.text.char_width(c)
+}
+
+pub fn Row.put(mut r: Row, theme: Theme, text: str, look: Look) {
+    for g in glyphs(text, []) { r.put_glyph(theme, g.c, look) }
+}
+
+/// Fills with blanks up to column `width`.
+pub fn Row.pad_to(mut r: Row, theme: Theme, width: u64, look: Look) {
+    while r.width < width { r.put_glyph(theme, std.text.Char(' '), look) }
+}

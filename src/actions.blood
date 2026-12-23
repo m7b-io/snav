@@ -1,0 +1,166 @@
+/// What snav asks other programs to do: open a file, and use the clipboard.
+namespace snav
+
+/// Why an action did not happen, in words for the status line.
+@derive(Eq, Show)
+pub struct Refusal { pub why: str }
+
+priv fn is_installed(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    // Editors on Windows are often started by a script: `code.cmd`.
+    std.sys.which(program, .AllowScripts) is .Some(_)
+}
+
+/// `argv` for a Windows batch file, which only `cmd.exe` runs. It reads the arguments once more, and they
+/// can hold the name of any file in a repository, so what it would act on is refused.
+pub fn script_command(argv: Vec<str>) -> Vec<str> fails { Refusal } {
+    for word in argv {
+        let bytes: [u8] = word
+        for b in b"\"%&|<>^\r\n" {
+            if std.bytes.find_byte(bytes, 0, bytes.len, b) < bytes.len { fail Refusal { why: "cannot give a script this safely: $word" } }
+        }
+    }
+    // Without `call`, `cmd.exe` drops the quotes of a program with blanks in its path.
+    let out: Vec<str> = ["cmd.exe", "/d", "/c", "call", argv[0].replace("/", "\\")]
+    for i in 1..argv.len() { out.push(argv[i].clone()) }
+    out
+}
+
+/// Whether Windows finds a batch file for `program`, such as `code.cmd` for `code`.
+priv fn is_script(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .Windows) { return false }
+    let .Some(path) = std.sys.which(program, .AllowScripts) else { return false }
+    let name = std.text.ascii_lower_str(path)
+    name.ends_with(".cmd") || name.ends_with(".bat")
+}
+
+/// Runs `argv` away from the terminal, giving it `input`; answers what it printed, if `capture`.
+/// Without `capture` it gets no pipe to hold open: `wl-copy` and editors leave a process behind,
+/// and waiting for that one to close its output would hang.
+priv fn run_quietly(argv: Vec<str>, input: str, capture: bool) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refusal } {
+    let program = argv[0].clone()
+    let command = std.sys.argv_command(if is_script(program) { script_command(argv)? } else { argv.clone() })
+    if !capture { command.stdout = .Null }
+    command.stderr = .Null
+    try {
+        let child = std.sys.spawn_stdin(command)?
+        let took_input = try {
+            child.write_all(input)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        child.close_stdin()
+        let done = child.close()?
+        match done.status {
+            .Code(code) => if code != 0 { fail Refusal { why: "$program: exit status $code" } },
+            .Signal(number) => fail Refusal { why: "$program: killed by signal $number" },
+            .Unknown => fail Refusal { why: "$program: ended abnormally" },
+        }
+        if !took_input { fail Refusal { why: "$program: did not read its input" } }
+        done.stdout
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { why: "$program: $kind" },
+        _ => ?,
+    }
+}
+
+/// Splits a command line at blanks outside quotes. Backslashes are ordinary, as in Windows paths.
+pub fn split_command(line: str) -> Vec<str> fails { Refusal } {
+    let out: Vec<str> = []
+    let word = ""
+    let in_word = false
+    let quote: u32 = 0
+    for ch in line.chars() {
+        let c: u32 = ch
+        if quote != 0 {
+            if c == quote { quote = 0 } else { word.push_char(ch) }
+        } else if c == '\'' || c == '"' {
+            quote = c
+            in_word = true
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if in_word { out.push(std.mem.take(mut word)) }
+            in_word = false
+        } else {
+            word.push_char(ch)
+            in_word = true
+        }
+    }
+    if quote != 0 { fail Refusal { why: "editor command has unclosed quote" } }
+    if in_word { out.push(word) }
+    out
+}
+
+/// `word` with each name in `values` replaced. What is put in is not looked at again.
+priv fn fill_in(word: str, values: [(str, str)]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < word.len() {
+        let next = at
+        for v in values {
+            if std.text.matches_at(word, at, v.0) {
+                out.push(v.1)
+                next = at + v.0.len()
+                break
+            }
+        }
+        if next == at {
+            next = at + char_at(word, at).1
+            out.push(word[at..next].clone())
+        }
+        at = next
+    }
+    out
+}
+
+/// `--editor-cmd` with its placeholders filled in.
+pub fn editor_command(template: str, file: str, line: u32, column: u32) -> Vec<str> fails { Refusal } {
+    let argv = split_command(template)?
+    if argv.is_empty() { fail Refusal { why: "editor command is empty" } }
+    let values: [(str, str); 4] = [("{target}", "$file:$line:$column"), ("{line}", "$line"), ("{col}", "$column"), ("{file}", file.clone())]
+    [fill_in(word, values) for word in argv]
+}
+
+/// Opens `file` at a position, with `editor_cmd` or else the first of Zed and the system's opener.
+pub fn open_location(file: str, line: u32, column: u32, editor_cmd: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refusal } {
+    if !editor_cmd.trim().is_empty() {
+        let argv = editor_command(editor_cmd, file, line, column)?
+        if !is_installed(argv[0]) { fail Refusal { why: "editor command not found: ${argv[0]}" } }
+        let _ = run_quietly(argv, "", false)?
+        return
+    }
+    if is_installed("zed") {
+        let _ = run_quietly(["zed", "$file:$line:$column"], "", false)?
+        return
+    }
+    let argv: Vec<str> = match std.os.target() {
+        .MacOs => ["open", file.clone()],
+        .Windows => ["explorer.exe", file.replace("/", "\\")],
+        _ => ["xdg-open", file.clone()],
+    }
+    if !is_installed(argv[0]) { fail Refusal { why: "zed and ${argv[0]} are unavailable" } }
+    let opened = try run_quietly(argv, "", false)
+    // Explorer reports failure even when it opens the file.
+    if opened is .Err(e) && !(std.os.target() is .Windows) { fail Refusal { why: e.why.clone() } }
+}
+
+/// The first of `commands` whose program is installed.
+priv fn first_installed(commands: Vec<Vec<str>>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Refusal } {
+    for c in commands { if is_installed(c[0]) { return c.clone() } }
+    fail Refusal { why: "no clipboard utility found (install wl-clipboard, xclip, or xsel)" }
+}
+
+pub fn copy_text(text: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refusal } {
+    let argv = first_installed(match std.os.target() {
+        .MacOs => [["pbcopy"]],
+        .Windows => [["clip"]],
+        _ => [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]],
+    })?
+    let _ = run_quietly(argv, text, false)?
+}
+
+pub fn paste_text() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refusal } {
+    let argv = first_installed(match std.os.target() {
+        .MacOs => [["pbpaste"]],
+        .Windows => [["powershell", "-NoProfile", "-Command", "Get-Clipboard"]],
+        _ => [["wl-paste", "--no-newline"], ["xclip", "-selection", "clipboard", "-out"], ["xsel", "--clipboard", "--output"]],
+    })?
+    run_quietly(argv, "", true)?
+}

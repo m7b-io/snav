@@ -1,0 +1,127 @@
+/// The terminal as a full-screen surface: raw mode, reading keys, and writing changed rows.
+namespace snav
+
+/// The alternate screen, a hidden cursor, and pastes marked as such.
+priv const ENTER: str = "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J"
+priv const LEAVE: str = "\x1b[?2004l\x1b[?25h\x1b[?1049l"
+
+/// How long an `ESC` waits to turn out to be the start of a longer sequence.
+priv const ESCAPE_WAIT_MS: u64 = 25
+
+/// How long a paste may stall before its end mark is given up on.
+priv const PASTE_WAIT_MS: u64 = 5_000
+
+pub struct Screen {
+    /// Where keys come from: standard input, or the terminal itself when that is redirected.
+    priv input: std.os.Fd,
+    /// Windows only, where it takes the place of `input`.
+    priv console: Console,
+    priv pending: std.bytes.Bytes,
+    /// How long nothing has arrived.
+    priv quiet_ms: u64,
+    /// The rows as last written.
+    priv shown: Vec<std.bytes.Bytes>,
+}
+
+priv fn name_errno(code: i32) -> std.sys.IoError { std.sys.io_of(code, "terminal") }
+
+/// Takes over the terminal. Whatever ends the process, `std.os.ExitCleanup` gives it back, except on
+/// Windows, where only `close` does.
+pub fn Screen.open() -> Screen needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.os.ExitCleanup, ConsoleSys } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let .Some(console) = Console.open() else { fail std.sys.io(.NotFound, "console") }
+        std.sys.Stdio.write_out(ENTER)?
+        return Screen { input: std.os.from_raw(0), console, pending: std.bytes.Bytes.new(), quiet_ms: 0, shown: [] }
+    }
+    let input = if std.sys.Stdio.is_tty(0) { std.os.from_raw(0) } else { std.sys.Fs.open("/dev/tty", .ReadWrite)? }
+    try {
+        let _ = std.os.ExitCleanup.register(1, LEAVE, input.borrow().raw_fd(), 0)?
+        let _ = std.sys.Tty.raw_mode(input)?
+        std.sys.Stdio.write_out(ENTER)?
+    } catch {
+        std.os.Errno { code } => {
+            let _ = std.os.into_raw(move input)
+            fail name_errno(code)
+        },
+        std.sys.IoError { kind, path } => {
+            let _ = std.os.ExitCleanup.finish()
+            let _ = std.os.into_raw(move input)
+            fail std.sys.io(kind, path)
+        },
+    }
+    Screen { input, console: Console.default(), pending: std.bytes.Bytes.new(), quiet_ms: 0, shown: [] }
+}
+
+pub fn Screen.close(move s: Screen) needs { std.sys.Stdio, std.os.ExitCleanup, ConsoleSys } {
+    let Screen { input, console, .. } = move s
+    if std.os.target() is .Windows {
+        // With the console gone there is nothing left to reset.
+        let _ = std.sys.Stdio.write_out(LEAVE) ?? ()
+        console.restore()
+    } else {
+        let _ = std.os.ExitCleanup.finish()
+    }
+    let _ = std.os.into_raw(move input)
+}
+
+/// The terminal's columns and rows.
+pub fn Screen.size(s: Screen) -> (u64, u64) needs { std.sys.Tty, ConsoleSys } {
+    if std.os.target() is .Windows { return s.console.size() }
+    try {
+        let w = std.sys.Tty.winsize(s.input)?
+        if w.cols == 0 || w.rows == 0 { (80, 24) } else { (w.cols.to_u64(), w.rows.to_u64()) }
+    } catch { std.sys.IoError { .. } => (80u64, 24u64) }
+}
+
+/// Appends the bytes that arrive within `ms` to what is pending; `false` when the terminal is gone.
+priv fn Screen.read(mut s: Screen, ms: u64) -> bool needs { std.os.Libc, ConsoleSys } {
+    if std.os.target() is .Windows { return s.console.read(ms, mut s.pending) }
+    let fds = std.os.poll_batch(s.input.borrow().raw_fd(), std.os.POLLIN)
+    let ready = try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), ms.to_i32())? > 0 } catch {
+        // A signal, such as a window size change.
+        std.os.Errno { .. } => false,
+    }
+    if !ready { return true }
+    let chunk: [u8; 4096] = [0; 4096]
+    let n = s.input.read(mut chunk) ?? 0
+    s.pending.push_bytes(chunk[..n])
+    n > 0
+}
+
+/// The keys pressed within `ms`. `.None` means the terminal is gone.
+pub fn Screen.keys(mut s: Screen, ms: u64) -> Option<Vec<KeyPress>> needs { std.os.Libc, ConsoleSys } {
+    let pasting = in_paste(s.pending)
+    let wait = if pasting { std.num.max(ms, ESCAPE_WAIT_MS) } else if s.pending.is_empty() { ms } else { ESCAPE_WAIT_MS }
+    let before = s.pending.len()
+    if !s.read(wait) { return .None }
+    let is_quiet = s.pending.len() == before
+    s.quiet_ms = if is_quiet { s.quiet_ms + wait } else { 0 }
+    // The bytes of a slow paste must never be taken for keys.
+    let keys = take_keys(mut s.pending, is_quiet && (!pasting || s.quiet_ms >= PASTE_WAIT_MS))
+    trim_paste(mut s.pending)
+    .Some(keys)
+}
+
+/// Forgets what is on the terminal, so the next `show` writes everything.
+pub fn Screen.reset(mut s: Screen) { s.shown = [] }
+
+/// Shows `rows`, writing only the ones that changed.
+pub fn Screen.show(mut s: Screen, move rows: Vec<Row>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    if s.shown.len() != rows.len() {
+        out.push_str("\x1b[0m\x1b[2J")
+        s.shown = [std.bytes.Bytes.new() for _ in rows]
+    }
+    for i in 0..rows.len() {
+        let bytes = rows[i].bytes.view_of()
+        if bytes.eq(s.shown[i].view_of()) { continue }
+        out.push_str("\x1b[")
+        out.push_u64(i + 1)
+        out.push_str(";1H")
+        out.push_bytes(bytes)
+        out.push_str("\x1b[0m\x1b[K")
+        s.shown[i].clear()
+        s.shown[i].push_bytes(bytes)
+    }
+    if !out.is_empty() { std.sys.Stdio.write_out(out)? }
+}

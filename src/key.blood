@@ -1,0 +1,439 @@
+/// The name a line declares: what a query is matched against first.
+namespace snav
+
+/// Where a candidate's key lies: a byte range of its line, or of its file's path.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Key {
+    Text { from: u32, to: u32 },
+    Path { from: u32, to: u32 },
+}
+
+/// Tried in order; the first capture group of the first one that matches is the key.
+priv const KEY_PATTERNS: [str; 30] = [
+    r#"^\s*(?:export\s+)?(?:inline\s+)?namespace\s+([A-Za-z_][A-Za-z0-9_]*(?:(?:::|\.)[A-Za-z_][A-Za-z0-9_]*)*)\b"#,
+    r#"^\s*(?:module|package)\s+([A-Za-z_][A-Za-z0-9_]*(?:(?:::|\.)[A-Za-z_][A-Za-z0-9_]*)*)\b"#,
+    r#"^\s*(?:(?:export|default|async|public|private|protected|internal|abstract|final|sealed|partial|static)\s+)*(?:function|class|interface|type|enum|record)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b"#,
+    r#"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)"#,
+    r#"^\s*func\s*(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\("#,
+    r#"^\s*(?:type|var|const)\s+([A-Za-z_][A-Za-z0-9_]*)"#,
+    r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:fn|struct|enum|trait|mod|type|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)"#,
+    r#"^\s*test\s+"((?:\\.|[^"\\])+)""#,
+    r#"^\s*(?:async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)"#,
+    r#"^\s*(?:(?:public|private|protected|internal|static|final|abstract|virtual|override|async|extern|unsafe|sealed|partial|readonly|synchronized|native|strictfp)\s+)+(?:[A-Za-z_][A-Za-z0-9_<>,.?\[\]]*\s+)+([A-Za-z_][A-Za-z0-9_]*)\s*\("#,
+    r#"^\s*(?:(?:public|private|protected|internal|abstract|final|sealed|partial|static|open|override|data|inline|suspend|tailrec|operator|infix|external|lateinit|const|inner|annotation|enum|value)\s+)*(?:fun|object|class|interface|typealias)\s+([A-Za-z_][A-Za-z0-9_]*)\b"#,
+    r#"^\s*(?:interface|class|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)"#,
+    r#"^\s*(?:fun|val|var|object|class|interface)\s+([A-Za-z_][A-Za-z0-9_]*)"#,
+    r#"^\s*\[\[([A-Za-z0-9_.:-]+)\]\]\s*$"#,
+    r#"^\s*\[([A-Za-z0-9_.:-]+)\]\s*$"#,
+    r#"^\s*"((?:\\.|[^"\\])+)"\s*:"#,
+    r#"^\s*'([^']+)'\s*:"#,
+    r#"^\s*-\s*"((?:\\.|[^"\\])+)"\s*:"#,
+    r#"^\s*-\s*'([^']+)'\s*:"#,
+    r#"^\s*-\s*([A-Za-z0-9_.-]+)\s*:"#,
+    r#"^\s*export\s+([A-Za-z_][A-Za-z0-9_.-]*)\s*="#,
+    r#"^\s*[A-Za-z0-9_.-]+\s+"(?:\\.|[^"\\])+"\s+"((?:\\.|[^"\\])+)"\s*\{"#,
+    r#"^\s*[A-Za-z0-9_.-]+\s+"((?:\\.|[^"\\])+)"\s*\{"#,
+    r#"^\s*<[^>]*\b(?:[Kk][Ee][Yy]|[Nn][Aa][Mm][Ee]|[Ii][Dd])\s*=\s*"((?:\\.|[^"\\])+)""#,
+    r#"^\s*<[^>]*\b(?:[Kk][Ee][Yy]|[Nn][Aa][Mm][Ee]|[Ii][Dd])\s*=\s*'([^']+)'"#,
+    r#"^\s*<\s*([A-Za-z_][A-Za-z0-9_.:-]*)\b"#,
+    r#"^\s*([A-Za-z0-9_.-]+)\s*\{"#,
+    r#"^\s*([A-Za-z0-9_.-]+)\s*(?::|=)"#,
+    r#"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:="#,
+    r#"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:"#,
+]
+
+/// Words that never name anything, in lowercase.
+priv const STOP_WORDS: [str; 37] = [
+    "if", "for", "while", "switch", "return", "case", "break", "continue", "default", "func", "type",
+    "const", "var", "class", "interface", "enum", "namespace", "module", "package", "export",
+    "public", "private", "protected", "internal", "abstract", "final", "sealed", "partial", "static",
+    "inline", "pub", "def", "fn", "fun", "object", "typealias", "test",
+]
+
+/// Compiled key patterns and the storage to run them, one per scanning thread.
+pub struct KeyFinder {
+    priv patterns: Vec<Regex>,
+    priv scratch: RegexScratch,
+}
+
+pub fn KeyFinder.new() -> KeyFinder {
+    let patterns: Vec<Regex> = Vec.with_capacity(KEY_PATTERNS.len())
+    for p in KEY_PATTERNS {
+        // The table is fixed, and the tests compile all of it.
+        if (try Regex.compile(p, RegexOptions { unicode: false })) is .Ok(r) { patterns.push(r) }
+    }
+    KeyFinder { patterns, scratch: RegexScratch.new() }
+}
+
+priv fn is_stop_word(word: [u8]) -> bool {
+    if word.len < 2 || word.len > 9 { return false }
+    let first = std.text.ascii_lower(word[0])
+    for s in STOP_WORDS {
+        if s.len() == word.len && s.byte(0) == first && std.bytes.eq_ignore_ascii_case(word, 0, word.len, s) { return true }
+    }
+    false
+}
+
+priv fn in_text(from: u64, to: u64) -> Key { .Text { from: from.to_u32(), to: to.to_u32() } }
+
+/// The key of `line`, found in the file at `path`, which holds `content`.
+pub fn KeyFinder.find(mut k: KeyFinder, line: [u8], path: str, content: Content) -> Key {
+    if content is .Config {
+        if config_key(line) is .Some(key) { return key }
+    }
+    if function_key(line) is .Some(key) { return key }
+    if line.len > 0 && is_name_byte(line[0]) {
+        if word_key(line) is .Some(key) { return key }
+    } else { for p in k.patterns {
+        if p.find_from(line, 0, mut k.scratch) is .Some(found) {
+            if found.group is .Some(g) { return in_text(g.0, g.1) }
+        }
+    } }
+    if first_identifier(line) is .Some(word) {
+        if !is_stop_word(line[word.0..word.1]) { return in_text(word.0, word.1) }
+    }
+    let base: view str = base_name(path)
+    let from = path.len() - base.len()
+    let stem = base.len() - dot_extension(base).len()
+    if stem == 0 { .Path { from: 0, to: path.len().to_u32() } } else {
+        .Path { from: from.to_u32(), to: (from + stem).to_u32() }
+    }
+}
+
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn first_identifier(line: [u8]) -> Option<(u64, u64)> {
+    let from: u64 = 0
+    while from < line.len && !starts_name(line[from]) { from += 1 }
+    if from == line.len { return .None }
+    let to = from
+    while to < line.len && is_name_byte(line[to]) { to += 1 }
+    .Some((from, to))
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn skip_blank(line: [u8], at: u64) -> u64 {
+    let i = at
+    while i < line.len && is_blank(line[i]) { i += 1 }
+    i
+}
+
+/// The identifier right before the first `(`.
+priv fn function_key(line: [u8]) -> Option<Key> {
+    let from = skip_blank(line, 0)
+    let end = std.bytes.find_byte(line, from, line.len, '(')
+    if end == line.len { return .None }
+    while end > from && (is_blank(line[end - 1]) || line[end - 1] == '&' || line[end - 1] == '*' || line[end - 1] == ':' || line[end - 1] == '.') {
+        end -= 1
+    }
+    let start = end
+    while start > from && (is_name_byte(line[start - 1]) || line[start - 1] == '$' || line[start - 1] == '~') { start -= 1 }
+    if start == end || is_stop_word(line[start..end]) { return .None }
+    .Some(in_text(start, end))
+}
+
+/// The key of a configuration line, read without a regex.
+priv fn config_key(line: [u8]) -> Option<Key> {
+    let at = skip_blank(line, 0)
+    if at == line.len { return .None }
+    match line[at] {
+        '[' => {
+            let double = at + 1 < line.len && line[at + 1] == '['
+            let from = if double { at + 2 } else { at + 1 }
+            let end = if double { std.bytes.find(line, from, line.len, "]]") } else {
+                std.bytes.find_byte(line, from, line.len, ']')
+            }
+            return if end == line.len { .None } else { .Some(in_text(from, end)) }
+        },
+        '"' | '\'' => if quoted_key(line, at) is .Some(key) { return .Some(key) },
+        '-' => {
+            let item = skip_blank(line, at + 1)
+            if item == line.len { return .None }
+            return if line[item] == '"' || line[item] == '\'' { quoted_key(line, item) } else { simple_key(line, item) }
+        },
+        '<' => if tag_key(line, at) is .Some(key) { return .Some(key) },
+        _ => (),
+    }
+    if std.bytes.starts_with(line[at..], "export ") {
+        if simple_key(line, skip_blank(line, at + 7)) is .Some(key) { return .Some(key) }
+    }
+    simple_key(line, at)
+}
+
+priv fn quoted_key(line: [u8], at: u64) -> Option<Key> {
+    let end = at + 1
+    while end < line.len && !(line[end] == line[at] && line[end - 1] != '\\') { end += 1 }
+    if end == line.len { return .None }
+    let colon = skip_blank(line, end + 1)
+    if colon == line.len || line[colon] != ':' { return .None }
+    .Some(in_text(at + 1, end))
+}
+
+priv fn simple_key(line: [u8], at: u64) -> Option<Key> {
+    let end = key_end(line, at)
+    let next = skip_blank(line, end)
+    if end == at || next == line.len { return .None }
+    if line[next] == ':' || line[next] == '=' || line[next] == '{' { .Some(in_text(at, end)) } else { .None }
+}
+
+/// The value of a tag's `key`, `name` or `id` attribute, else the tag's own name.
+priv fn tag_key(line: [u8], at: u64) -> Option<Key> {
+    let attributes: [str; 6] = ["key=\"", "name=\"", "id=\"", "key='", "name='", "id='"]
+    for a in attributes {
+        let from = find_ignoring_case(line, at, a)
+        if from < line.len {
+            let value = from + a.len()
+            let end = std.bytes.find_byte(line, value, line.len, line[value - 1])
+            if end < line.len { return .Some(in_text(value, end)) }
+        }
+    }
+    let from = at + 1
+    while from < line.len && (is_blank(line[from]) || line[from] == '/') { from += 1 }
+    let end = from
+    while end < line.len && (is_key_byte(line[end]) || line[end] == ':') { end += 1 }
+    if end == from { .None } else { .Some(in_text(from, end)) }
+}
+
+priv fn find_ignoring_case(line: [u8], from: u64, lower: str) -> u64 {
+    let n = lower.len()
+    if line.len < n { return line.len }
+    for i in from..=(line.len - n) {
+        if std.bytes.eq_ignore_ascii_case(line, i, i + n, lower) { return i }
+    }
+    line.len
+}
+
+/// `skip_space`, for ASCII blanks only.
+@inline
+priv fn skip_ascii_space(line: [u8], at: u64) -> u64 {
+    let i = at
+    while i < line.len && (line[i] == ' ' || (line[i] >= 9 && line[i] <= 13)) { i += 1 }
+    i
+}
+
+/// Past the blanks after `end`; `.None` when there are none.
+@inline
+priv fn gap(line: [u8], end: u64) -> Option<u64> {
+    let next = skip_ascii_space(line, end)
+    if next > end { .Some(next) } else { .None }
+}
+
+/// The end of the identifier at `at`, or `at` when none begins there.
+@inline
+priv fn ident_end(line: [u8], at: u64) -> u64 {
+    if at < line.len && starts_name(line[at]) { word_end(line, at) } else { at }
+}
+
+priv fn ident_at(line: [u8], at: u64) -> Option<Key> {
+    let end = ident_end(line, at)
+    if end > at { .Some(in_text(at, end)) } else { .None }
+}
+
+/// An identifier that may hold `$`. With `whole`, it has to end at a word boundary.
+priv fn dollar_ident_at(line: [u8], at: u64, whole: bool) -> Option<Key> {
+    if at >= line.len || !(starts_name(line[at]) || line[at] == '$') { return .None }
+    let end = at + 1
+    while end < line.len && (is_name_byte(line[end]) || line[end] == '$') { end += 1 }
+    if whole {
+        while end > at && is_name_byte(line[end - 1]) == (end < line.len && is_name_byte(line[end])) { end -= 1 }
+    }
+    if end > at { .Some(in_text(at, end)) } else { .None }
+}
+
+/// Identifiers joined by `.` or `::`.
+priv fn dotted_at(line: [u8], at: u64) -> Option<Key> {
+    let end = ident_end(line, at)
+    if end == at { return .None }
+    loop {
+        let next = if end < line.len && line[end] == '.' { end + 1 } else if std.bytes.starts_with(line[end..], "::") { end + 2 } else { break }
+        let more = ident_end(line, next)
+        if more == next { break }
+        end = more
+    }
+    .Some(in_text(at, end))
+}
+
+@derive(Copy)
+priv struct Lead {
+    /// Precedes a type in TypeScript, Java or C#.
+    type_modifier: bool = false,
+    /// Precedes a declaration in Kotlin.
+    kotlin_modifier: bool = false,
+}
+
+priv const NO_LEAD: Lead = Lead {}
+priv const ANY_LEAD: Lead = Lead { type_modifier: true, kotlin_modifier: true }
+
+priv fn lead_of(word: [u8]) -> Lead {
+    if word.eq("public") || word.eq("private") || word.eq("protected") || word.eq("internal") || word.eq("abstract")
+        || word.eq("final") || word.eq("sealed") || word.eq("partial") || word.eq("static") { return ANY_LEAD }
+    if word.eq("export") || word.eq("default") || word.eq("async") { return Lead { type_modifier: true } }
+    if word.eq("open") || word.eq("override") || word.eq("data") || word.eq("inline") || word.eq("suspend")
+        || word.eq("tailrec") || word.eq("operator") || word.eq("infix") || word.eq("external") || word.eq("lateinit")
+        || word.eq("const") || word.eq("inner") || word.eq("annotation") || word.eq("enum") || word.eq("value") {
+        return Lead { kotlin_modifier: true }
+    }
+    NO_LEAD
+}
+
+/// What `KEY_PATTERNS` find in a line that starts with a letter, digit or `_`, tried in the same order.
+pub fn word_key(line: [u8]) -> Option<Key> {
+    let end = word_end(line, 0)
+    let word = line[..end]
+    if gap(line, end) is .Some(next) {
+        if declared_key(line, word, next) is .Some(key) { return .Some(key) }
+    } else if std.bytes.starts_with(line, "func") {
+        if go_func_key(line) is .Some(key) { return .Some(key) }
+    } else if word.eq("pub") {
+        if rust_key(line, word, end) is .Some(key) { return .Some(key) }
+    }
+    plain_key(line)
+}
+
+/// `word_key` for a first `word` with blanks after it, up to `next`.
+priv fn declared_key(line: [u8], word: [u8], next: u64) -> Option<Key> {
+    let second = line[next..word_end(line, next)]
+    let after_second = next + second.len
+    let is_export = word.eq("export")
+
+    // namespace
+    let at: u64 = 0
+    if is_export { at = next }
+    let here = line[at..word_end(line, at)]
+    if here.eq("inline") {
+        if gap(line, at + here.len) is .Some(n) {
+            at = n
+            here = line[at..word_end(line, at)]
+        }
+    }
+    if here.eq("namespace") {
+        if gap(line, at + here.len) is .Some(n) { if dotted_at(line, n) is .Some(key) { return .Some(key) } }
+    }
+    if word.eq("module") || word.eq("package") { if dotted_at(line, next) is .Some(key) { return .Some(key) } }
+
+    if led_key(line, false) is .Some(key) { return .Some(key) }
+    if is_export {
+        if second.eq("const") || second.eq("let") || second.eq("var") {
+            if gap(line, after_second) is .Some(n) { if dollar_ident_at(line, n, false) is .Some(key) { return .Some(key) } }
+        }
+    } else if word.eq("const") || word.eq("let") || word.eq("var") {
+        if dollar_ident_at(line, next, false) is .Some(key) { return .Some(key) }
+    }
+    if std.bytes.starts_with(line, "func") { if go_func_key(line) is .Some(key) { return .Some(key) } }
+    if word.eq("type") { if ident_at(line, next) is .Some(key) { return .Some(key) } }
+    if rust_key(line, word, word.len) is .Some(key) { return .Some(key) }
+    if word.eq("test") && next < line.len && line[next] == '"' {
+        if quoted_end(line, next) is .Some(e) { return .Some(in_text(next + 1, e - 1)) }
+    }
+    if word.eq("async") && second.eq("def") {
+        if gap(line, after_second) is .Some(n) { if ident_at(line, n) is .Some(key) { return .Some(key) } }
+    }
+    if word.eq("def") || word.eq("class") { if ident_at(line, next) is .Some(key) { return .Some(key) } }
+    if method_key(line) is .Some(key) { return .Some(key) }
+    if led_key(line, true) is .Some(key) { return .Some(key) }
+    if word.eq("interface") || word.eq("enum") || word.eq("record") || word.eq("fun") || word.eq("val") || word.eq("object") {
+        if ident_at(line, next) is .Some(key) { return .Some(key) }
+    }
+    if is_export {
+        let from = next
+        if from < line.len && starts_name(line[from]) {
+            let e = key_end(line, from)
+            let eq = skip_ascii_space(line, e)
+            if eq < line.len && line[eq] == '=' { return .Some(in_text(from, e)) }
+        }
+    }
+    .None
+}
+
+/// The name after any number of modifiers and a keyword, of Kotlin or of the languages with types.
+priv fn led_key(line: [u8], kotlin: bool) -> Option<Key> {
+    let at: u64 = 0
+    loop {
+        let end = word_end(line, at)
+        let word = line[at..end]
+        let next = gap(line, end)?
+        let found = if kotlin {
+            word.eq("fun") || word.eq("object") || word.eq("class") || word.eq("interface") || word.eq("typealias")
+        } else {
+            word.eq("function") || word.eq("class") || word.eq("interface") || word.eq("type") || word.eq("enum") || word.eq("record")
+        }
+        if found && (if kotlin { ident_at(line, next) } else { dollar_ident_at(line, next, true) }) is .Some(key) { return .Some(key) }
+        let lead = lead_of(word)
+        if !(if kotlin { lead.kotlin_modifier } else { lead.type_modifier }) { return .None }
+        at = next
+    }
+}
+
+/// `func name(` or `func (receiver) name(`.
+priv fn go_func_key(line: [u8]) -> Option<Key> {
+    let at = skip_ascii_space(line, 4)
+    if at < line.len && line[at] == '(' {
+        let close = std.bytes.find_byte(line, at, line.len, ')')
+        if close == line.len { return .None }
+        at = skip_ascii_space(line, close + 1)
+    }
+    let end = ident_end(line, at)
+    let paren = skip_ascii_space(line, end)
+    if end > at && paren < line.len && line[paren] == '(' { .Some(in_text(at, end)) } else { .None }
+}
+
+/// The name after `pub`, `pub(..)` or neither, and one of Rust's keywords. `word`, the first one, ends at `end`.
+priv fn rust_key(line: [u8], word: [u8], end: u64) -> Option<Key> {
+    let at: u64 = 0
+    if word.eq("pub") {
+        let e = end
+        if e < line.len && line[e] == '(' {
+            let close = std.bytes.find_byte(line, e, line.len, ')')
+            if close == line.len { return .None }
+            e = close + 1
+        }
+        at = gap(line, e)?
+    }
+    let e = word_end(line, at)
+    let kind = line[at..e]
+    if !(kind.eq("fn") || kind.eq("struct") || kind.eq("enum") || kind.eq("trait") || kind.eq("mod") || kind.eq("type")
+        || kind.eq("const") || kind.eq("static")) { return .None }
+    ident_at(line, gap(line, e)?)
+}
+
+/// The name of a method `is_method` accepts.
+priv fn method_key(line: [u8]) -> Option<Key> {
+    let end = word_end(line, 0)
+    if !role_of(line[..end]).method_modifier { return .None }
+    let at = gap(line, end)?
+    let words: u64 = 1
+    // The last name before a `(` wins, as the pattern's words are greedy.
+    let best: Option<Key> = .None
+    while at < line.len && starts_name(line[at]) {
+        let name_end = word_end(line, at)
+        if words >= 2 {
+            let paren = skip_ascii_space(line, name_end)
+            if paren < line.len && line[paren] == '(' { best = .Some(in_text(at, name_end)) }
+        }
+        let type_end = name_end
+        while type_end < line.len && is_type_byte(line[type_end]) { type_end += 1 }
+        let .Some(next) = gap(line, type_end) else { break }
+        at = next
+        words += 1
+    }
+    best
+}
+
+/// `key "label" "label" {`, `key {`, `key:` or `key =`.
+priv fn plain_key(line: [u8]) -> Option<Key> {
+    let end = key_end(line, 0)
+    let next = skip_ascii_space(line, end)
+    if next == line.len { return .None }
+    if next > end && line[next] == '"' {
+        let first = quoted_end(line, next)?
+        let at = skip_ascii_space(line, first)
+        if at > first && at < line.len && line[at] == '"' {
+            let second = quoted_end(line, at)?
+            let brace = skip_ascii_space(line, second)
+            return if brace < line.len && line[brace] == '{' { .Some(in_text(at + 1, second - 1)) } else { .None }
+        }
+        return if at < line.len && line[at] == '{' { .Some(in_text(next + 1, first - 1)) } else { .None }
+    }
+    if line[next] == '{' || line[next] == ':' || line[next] == '=' { .Some(in_text(0, end)) } else { .None }
+}

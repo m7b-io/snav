@@ -1,0 +1,314 @@
+/// Walking a tree and finding the lines that declare something.
+namespace snav
+
+@derive(Eq, Show, bind.Pack)
+pub struct ScanConfig {
+    /// Absolute.
+    pub root: str,
+    /// A regular expression to search for; empty for the built-in declaration and config patterns.
+    pub pattern: str,
+    pub no_ignore: bool,
+    pub exclude_tests: bool,
+}
+
+/// The places in a user's home that a scan reads or writes.
+pub struct UserPaths {
+    pub home: str,
+    /// Where `git/config` and `git/ignore` live.
+    pub config: str,
+    /// The index cache; `.None` keeps none.
+    pub cache: Option<str>,
+}
+
+pub fn UserPaths.find() -> UserPaths needs { std.sys.Env } {
+    let is_windows = std.os.target() is .Windows
+    let home = with_slashes(std.sys.Env.var(if is_windows { "USERPROFILE" } else { "HOME" }) ?? "")
+    let config = with_slashes(std.sys.Env.var("XDG_CONFIG_HOME") ?? "")
+    let cache = with_slashes(std.sys.Env.var(if is_windows { "LOCALAPPDATA" } else { "XDG_CACHE_HOME" }) ?? "")
+    let caches: str = if std.os.target() is .MacOs {
+        std.path.join(home, "Library/Caches")
+    } else if is_absolute(cache) {
+        cache
+    } else {
+        std.path.join(home, ".cache")
+    }
+    UserPaths {
+        config: if config.is_empty() { std.path.join(home, ".config") } else { config },
+        cache: if is_absolute(caches) { .Some(std.path.join(caches, "snav/last_index.bin")) } else { .None },
+        home,
+    }
+}
+
+pub enum ScanEvent {
+    /// The next part of the list as the last scan left it, which comes before anything is found.
+    Cached { index: Index },
+    /// All of it came, and it is intact.
+    CacheLoaded,
+    /// Nothing that came as `Cached` is to be trusted.
+    CacheRefused,
+    /// What the next files in the list hold.
+    Found { index: Index },
+    /// The scan is over, with the reason if it failed.
+    Finished { error: Option<str>, unreadable: u64 },
+}
+
+/// How far into a file a NUL byte means none of it is text.
+priv const BINARY_PROBE: u64 = 65_536
+
+priv struct Entry { name: str, is_dir: bool, is_config: bool }
+
+priv fn is_test_dir(name: str) -> bool {
+    name == "test" || name == "tests" || name == "__tests__" || name == "spec" || name == "specs"
+}
+
+priv fn is_test_file(name: str) -> bool {
+    name.contains("_test.") || name.contains("_spec.") || name.contains(".test.") || name.contains(".spec.")
+        || (name.starts_with("test_") && name.ends_with(".py"))
+}
+
+/// Orders the entries of one directory as the paths of the files in or below them.
+priv fn Entry.compare(a: Entry, b: Entry) -> Ordering {
+    let x: [u8] = a.name
+    let y: [u8] = b.name
+    let n = std.num.min(x.len, y.len)
+    let start = std.bytes.cmp(x[..n], y[..n])
+    if !(start is .Equal) { return start }
+    let after_x: u32 = if x.len > n { x[n].to_u32() + 1 } else if a.is_dir { '/' + 1 } else { 0 }
+    let after_y: u32 = if y.len > n { y[n].to_u32() + 1 } else if b.is_dir { '/' + 1 } else { 0 }
+    after_x.cmp(after_y)
+}
+
+/// `name` in `dir`, both relative to the scan root.
+priv fn below(dir: str, name: str) -> str { if dir.is_empty() { name.clone() } else { "$dir/$name" } }
+
+/// Lists `dir`, below the nearest rules `at`.
+priv fn list_dir(config: ScanConfig, rules: Rules, dir: str, at: Option<u32>) -> Listing needs { std.sys.Fs } {
+    let out = Listing { works: [], rules: .None, unreadable: false }
+    let full = if dir.is_empty() { config.root.clone() } else { std.path.join(config.root, dir) }
+    let entries = try { std.sys.Fs.list(full)? } catch {
+        std.sys.IoError { .. } => {
+            out.unreadable = true
+            return out
+        },
+    }
+    if !config.no_ignore {
+        let dots = DotFiles.default()
+        for e in entries { if e.name.starts_with(".") { dots.note(e.name) } }
+        out.rules = DirRules.read(full, dots, at, rules.in_repo(at))
+    }
+    let path = std.bytes.Bytes.new()
+    path.push_str(full)
+    if !full.ends_with("/") { path.push_byte('/') }
+    let prefix = path.len()
+
+    let kept: Vec<Entry> = []
+    for e in entries {
+        let is_dir = e.kind is .Dir
+        if !is_dir && !(e.kind is .File) { continue }
+        if config.exclude_tests && (if is_dir { is_test_dir(e.name) } else { is_test_file(e.name) }) { continue }
+        let content: Content = if is_dir || !config.pattern.is_empty() { .Declarations } else { Content.of(e.name) }
+        if content is .Neither { continue }
+        path.truncate(prefix)
+        path.push_str(e.name)
+        let verdict: Option<Verdict> = if config.no_ignore { .None } else { rules.verdict(out.rules, at, path, is_dir) }
+        if verdict is .Some(.Ignore) { continue }
+        // Dotfiles a default scan knows by name, such as `.env`, are wanted even though hidden.
+        let wanted = verdict is .Some(.Keep) || (!is_dir && config.pattern.is_empty())
+        if e.name.starts_with(".") && !wanted { continue }
+        kept.push(Entry { name: e.name.clone(), is_dir, is_config: content is .Config })
+    }
+    kept.sort_unstable_by { a, b => a.compare(b) }
+    let sources: Vec<str> = []
+    let configs: Vec<str> = []
+    for e in move kept {
+        let Entry { name, is_dir, is_config } = move e
+        if is_dir {
+            out.search(dir, mut sources, false, 1)
+            out.search(dir, mut configs, true, 1)
+            out.works.push(.List { dir: below(dir, name) })
+        } else if is_config {
+            configs.push(name)
+            out.search(dir, mut configs, true, JOB_FILES)
+        } else {
+            sources.push(name)
+            out.search(dir, mut sources, false, JOB_FILES)
+        }
+    }
+    out.search(dir, mut sources, false, 1)
+    out.search(dir, mut configs, true, 1)
+    out
+}
+
+/// Turns `names` into a job once there are `enough`.
+priv fn Listing.search(mut l: Listing, dir: str, mut names: Vec<str>, is_config: bool, enough: u64) {
+    if names.len() >= enough { l.works.push(.Search { dir: dir.clone(), names: std.mem.take(mut names), is_config }) }
+}
+
+/// What one searching thread keeps from file to file.
+priv struct Searcher {
+    pattern: Option<Regex>,
+    keys: KeyFinder,
+    scratch: RegexScratch,
+    data: std.bytes.Bytes,
+    /// Where the text of a group gathers before it is stored in a string of just its size.
+    text: str,
+}
+
+/// Adds the candidates of the file at `rel`, relative to the root, to `out`; `false` when it cannot be
+/// read.
+priv fn Searcher.search(mut s: Searcher, config: ScanConfig, root: std.os.DirFd, rel: str, stop: std.sync.Atomic<bool>, mut out: Index) -> bool needs { std.os.Libc } {
+    if !read_below(root, rel, mut s.data) { return false }
+    decode_marked(mut s.data)
+    let content = Content.of(base_name(rel))
+    let is_config = config.pattern.is_empty() && content is .Config
+    let first = out.items.len()
+    let all: [u8] = s.data.view_of()
+    // A NUL near the start means a binary file; one further in ends the readable part.
+    let nul = std.bytes.find_byte(all, 0, all.len, 0)
+    if nul < all.len && nul < BINARY_PROBE { return true }
+    let data = all[..nul]
+    let file = out.files.len().to_u32()
+    out.begin_file(rel, Lang.detect(rel))
+    let at: u64 = 0
+    let number: u32 = 0
+    while at < data.len {
+        let end = std.bytes.find_byte(data, at, data.len, '\n')
+        let line = data[at..end]
+        at = end + 1
+        number += 1
+        if number % 1024 == 0 && stop.load(.Relaxed) { break }
+        match s.pattern {
+            .Some(regex) => {
+                let last: Option<Found> = .None
+                let listed: Option<Candidate> = .None
+                while regex.next_match(line, last, mut s.scratch) is .Some(m) {
+                    if listed is .None { listed = .Some(s.candidate(file, number, line, content, mut out) ?? break) }
+                    if listed is .Some(c) { out.items.push(Candidate { column: (m.start + 1).to_u32(), ..c }) }
+                    last = .Some(m)
+                }
+            },
+            .None => if (if is_config { is_config_entry(line) } else { is_declaration(line) }) {
+                out.items.push(s.candidate(file, number, line, content, mut out) ?? break)
+            },
+        }
+    }
+    if out.items.len() == first { out.files.truncate(file.to_u64()) }
+    true
+}
+
+/// Stores `source`, line `line` of the last file of `out`, and says what is in it; `.None` when there is
+/// no more room.
+priv fn Searcher.candidate(mut s: Searcher, file: u32, line: u32, source: [u8], content: Content, mut out: Index) -> Option<Candidate> {
+    let end = if source.len > 0 && source[source.len - 1] == '\r' { source.len - 1 } else { source.len }
+    let (start, len) = out.add_text(std.bytes.trim_ascii_start(source[..end]))?
+    let c = Candidate { file, line, column: 1, key: .Text { from: 0, to: 0 }, semantic: 0, start, len }
+    let text = out.text(c)
+    c.semantic = semantic_score(text)
+    c.key = s.keys.find(text, out.path(c), content)
+    .Some(c)
+}
+
+/// Searches the files `names` in `dir`; adds the unreadable ones to `unreadable`.
+priv fn Searcher.search_files(
+    mut s: Searcher, config: ScanConfig, root: std.os.DirFd, dir: str, names: [str], stop: std.sync.Atomic<bool>, mut unreadable: u64,
+) -> Option<Index> needs { std.os.Libc } {
+    let index = Index.new()
+    s.text.clear()
+    index.texts.push(std.mem.take(mut s.text))
+    for name in names {
+        if stop.load(.Relaxed) { break }
+        if !s.search(config, root, below(dir, name), stop, mut index) { unreadable += 1 }
+    }
+    s.text = std.mem.replace(mut index.texts[0], "")
+    if index.items.is_empty() { return .None }
+    index.texts[0] = s.text.clone()
+    .Some(index)
+}
+
+priv struct Share {
+    saved: SavedParts,
+    unreadable: u64,
+    /// The root itself could not be listed.
+    is_rootless: bool,
+}
+
+/// Lists and searches until nothing is left to do.
+priv fn work_through(
+    config: ScanConfig, root: std.os.DirFd, regex: Option<Regex>, plan: std.sync.Mutex<Plan>, jobs: std.sync.Semaphore,
+    stop: std.sync.Atomic<bool>, cache: CacheWriter, out: std.sync.Channel<ScanEvent>,
+) -> Share needs { std.sys.Fs, std.os.Libc } {
+    let share = Share { saved: SavedParts.new(), unreadable: 0, is_rootless: false }
+    let s = Searcher { pattern: regex.clone(), keys: KeyFinder.new(), scratch: RegexScratch.new(), data: std.bytes.Bytes.new(), text: "" }
+    let rules = plan.with { p => p.rules.clone() }
+    loop {
+        jobs.acquire(1)
+        if stop.load(.Relaxed) { break }
+        let next = plan.with { p =>
+            // Every thread has its own copy of the rules, so that matching takes no lock.
+            for i in rules.dirs.len()..p.rules.dirs.len() { rules.dirs.push(p.rules.dirs[i].clone()) }
+            p.take()
+        }
+        // One permit goes round when all is done.
+        let .Some(job) = next else { break }
+        let Job { part, work, rules: above, config_part } = move job
+        let found: Option<Index> = .None
+        let listing: Option<Listing> = .None
+        match move work {
+            .Search { dir, names, .. } => {
+                found = s.search_files(config, root, dir, names, stop, mut share.unreadable)
+                if found is .Some(index) { cache.add(mut share.saved, part, index) }
+            },
+            .List { dir } => {
+                let l = list_dir(config, rules, dir, above)
+                if l.unreadable { if dir.is_empty() { share.is_rootless = true } else { share.unreadable += 1 } }
+                listing = .Some(l)
+            },
+        }
+        let permits = plan.with { p =>
+            let added: u64 = 0
+            if move listing is .Some(l) { added = p.listed(part, config_part, above, move l) } else { p.finish(part, found) }
+            while p.next_found() is .Some(index) { let _ = out.send(.Found { index }) }
+            if p.is_complete() { 1 } else { added }
+        }
+        if permits > 0 { jobs.release(permits) }
+    }
+    jobs.release(1)
+    cache.flush(mut share.saved)
+    share
+}
+
+/// Scans `config.root` with `workers` threads, sending what it finds to `out` in the order of the
+/// list, and saves it as the index cache. Setting `stop` ends it early, without touching the cache.
+pub fn scan(
+    config: ScanConfig, user: UserPaths, workers: u64, stop: std.sync.Atomic<bool>, out: std.sync.Channel<ScanEvent>,
+) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let unreadable: u64 = 0
+    let error: Option<str> = try {
+        let root = std.os.DirFd.open_dir(config.root)?
+        defer root.close_quiet()
+        let regex: Option<Regex> = if config.pattern.is_empty() { .None } else { .Some(Regex.compile_smart_case(config.pattern)?) }
+        let plan = std.sync.Mutex.new(Plan.new(Rules.above(config.root, user)))
+        let jobs = std.sync.Semaphore.new(1)
+        let file: Option<std.sys.AtomicFile> = match user.cache { .Some(path) => create_cache(path, config), .None => .None }
+        let cache = CacheWriter.new(if file is .Some(f) { .Some(f.borrow_fd()) } else { .None }, config)
+        let shares = std.tasks.run_workers<Share>(std.num.max(1, workers)) { _ =>
+            work_through(config, root, regex, plan, jobs, stop, cache, out)
+        }
+        let rootless = false
+        let saved: Vec<SavedParts> = []
+        for share in move shares {
+            let Share { saved: parts, unreadable: failed, is_rootless } = move share
+            unreadable += failed
+            if is_rootless { rootless = true }
+            saved.push(parts)
+        }
+        let done = std.sync.Mutex.into_inner(move plan)
+        let is_saved = !rootless && done.is_complete() && !stop.load(.Relaxed) && cache.finish(saved, done.order)
+        if move file is .Some(f) { if is_saved { let _ = f.commit() ?? () } else { f.abort() } }
+        if rootless { .Some("cannot list ${config.root}") } else { .None }
+    } catch {
+        BadPattern { at, why } => .Some("invalid --pattern at byte $at: $why"),
+        std.os.Errno { code } => .Some("cannot open ${config.root}: ${std.sys.io_of(code, "").kind}"),
+    }
+    let _ = out.send(.Finished { error, unreadable })
+}

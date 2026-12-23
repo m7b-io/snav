@@ -1,0 +1,357 @@
+/// Everything a scan found, and the ranking of it against a query.
+namespace snav
+
+@derive(Eq, Show, bind.Pack)
+pub struct SourceFile {
+    /// Relative to the scan root, `/`-separated.
+    pub path: str,
+    pub lang: Lang,
+    /// The one of `Index.texts` that holds the lines of its candidates, and where they begin in it.
+    pub slab: u32,
+    pub base: u64,
+}
+
+/// One line that declares something. There can be millions, so they own nothing.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Candidate {
+    /// Its file's position in `Index.files`.
+    pub file: u32,
+    pub line: u32,
+    pub column: u32,
+    pub key: Key,
+    pub semantic: i32,
+    /// Its text: `len` bytes, `start` bytes after its file's `base`.
+    pub start: u32,
+    pub len: u32,
+}
+
+@derive(Eq, Show, Default, bind.Pack)
+pub struct Index {
+    pub files: Vec<SourceFile>,
+    pub items: Vec<Candidate>,
+    /// The text of all candidates, one long string for each part of a scan.
+    pub texts: Vec<str>,
+}
+
+/// A candidate that matches the current query.
+@derive(Copy, Eq, Show)
+pub struct Hit {
+    pub item: u32,
+    pub score: i32,
+    /// The query matched the file rather than the line, so opening it goes to the top.
+    pub at_top: bool,
+}
+
+/// How many of the best hits a search puts in order. More than a screen, so that sorting the rest,
+/// which can be every candidate, waits until someone scrolls there.
+pub const SORTED_HITS: u64 = 256
+
+/// What a query found.
+@derive(Default)
+pub struct Results {
+    /// Every match. The first `SORTED_HITS` are the best, in order. Those after them are in order only
+    /// between `sorted_from` and `sorted_to`.
+    pub hits: Vec<Hit>,
+    /// Items that match too thinly to show. A longer query may still match them well.
+    pub loose: Vec<u32>,
+    priv sorted_from: u64,
+    priv sorted_to: u64,
+}
+
+/// Below this many candidates one thread ranks faster than several.
+pub const PARALLEL_FROM: u64 = 20_000
+priv const MIN_CHUNK: u64 = 4_096
+
+pub fn Index.new() -> Index { Index { files: [], items: [], texts: [] } }
+
+/// Moves every file and candidate of `more` to the end of `ix`.
+pub fn Index.append(mut ix: Index, move more: Index) {
+    let base = ix.files.len().to_u32()
+    let slabs = ix.texts.len().to_u32()
+    let Index { files, items, texts } = move more
+    if base > 0 {
+        for item in mut items { item.file += base }
+    }
+    for f in mut files { f.slab += slabs }
+    ix.files.append_move(move files)
+    ix.items.append_move(move items)
+    ix.texts.append_move(move texts)
+}
+
+/// Adds a file whose candidates' text goes to the end of the last of `texts`.
+pub fn Index.begin_file(mut ix: Index, path: str, lang: Lang) {
+    if ix.texts.is_empty() { ix.texts.push("") }
+    let slab = ix.texts.len() - 1
+    ix.files.push(SourceFile { path: path.clone(), lang, slab: slab.to_u32(), base: ix.texts[slab].len() })
+}
+
+/// Stores a line of the last file; answers where, as `Candidate.start` and `len`. `.None` when the file
+/// has no room for more: positions in it are kept in 32 bits.
+pub fn Index.add_text(mut ix: Index, line: [u8]) -> Option<(u32, u32)> {
+    let slab = ix.texts.len() - 1
+    let from = ix.texts[slab].len()
+    let start = from - ix.files[ix.files.len() - 1].base
+    let room = std.u32.MAX.to_u64() - start
+    if line.len > room { return .None }
+    if (try std.text.push_utf8(mut ix.texts[slab], line)) is .Err(_) {
+        // Longer than `line`: every ill-formed byte becomes three.
+        let mended = std.text.from_utf8_lossy(line)
+        if mended.len() > room { return .None }
+        ix.texts[slab].push(mended)
+    }
+    .Some((start.to_u32(), (ix.texts[slab].len() - from).to_u32()))
+}
+
+/// Whether `at` is in the middle of a character of `text`.
+priv fn splits_char(text: [u8], at: u64) -> bool { at < text.len && (text[at] & 0xc0) == 0x80 }
+
+/// Whether every candidate names a real place in a file below the root, and text and a
+/// key that are really there.
+pub fn Index.is_sound(ix: Index) -> bool {
+    for f in ix.files {
+        if f.slab.to_u64() >= ix.texts.len() || f.base > ix.texts[f.slab.to_u64()].len() { return false }
+        if f.path.is_empty() || f.path.starts_with("/") || "/${f.path}/".contains("/../") { return false }
+    }
+    for c in ix.items {
+        if c.file.to_u64() >= ix.files.len() || c.line == 0 || c.column == 0 { return false }
+        let f = ix.files[c.file.to_u64()]
+        let all: [u8] = ix.texts[f.slab.to_u64()]
+        let start = f.base + c.start.to_u64()
+        let end = start + c.len.to_u64()
+        if end > all.len || splits_char(all, start) || splits_char(all, end) { return false }
+        let (from, to, len) = match c.key {
+            .Text { from, to } => (from, to, c.len.to_u64()),
+            .Path { from, to } => (from, to, ix.path(c).len()),
+        }
+        if from > to || to.to_u64() > len { return false }
+    }
+    true
+}
+
+pub fn Index.path(ix: Index, item: Candidate) -> view str from { ix } { ix.files[item.file.to_u64()].path }
+
+/// The line of `item`, without the blanks it began with.
+pub fn Index.text(ix: Index, item: Candidate) -> [u8] from { ix } {
+    let f = ix.files[item.file.to_u64()]
+    let all: [u8] = ix.texts[f.slab.to_u64()]
+    let from = f.base + item.start.to_u64()
+    all[from..from + item.len.to_u64()]
+}
+
+pub fn Index.key(ix: Index, item: u64) -> [u8] from { ix } {
+    let c = ix.items[item]
+    let (whole, from, to) = match c.key {
+        .Text { from, to } => (ix.text(c), from, to),
+        .Path { from, to } => (path_bytes(ix, c), from, to),
+    }
+    whole[from.to_u64()..to.to_u64()]
+}
+
+priv fn path_bytes(ix: Index, item: Candidate) -> [u8] from { ix } {
+    let path: [u8] = ix.files[item.file.to_u64()].path
+    path
+}
+
+/// Whether a match is spread so thin that it is probably an accident.
+priv fn is_loose(s: Score, letters: u64) -> bool {
+    letters > 1 && s.span > letters * 5 && s.points.to_i64() < (letters * 4).to_i64()
+}
+
+/// The hit `item` is for `q`; without one, `loose` says whether it matched at all. `path_score` is
+/// what its file's path scores.
+priv fn Index.rank(ix: Index, item: u64, q: Query, path_score: Option<Score>, mut loose: bool) -> Option<Hit> {
+    let c = ix.items[item]
+    let path: view str = ix.files[c.file.to_u64()].path
+    let by_path = path_score
+    let by_text = fuzzy_score(ix.text(c), q)
+    // The key is part of one or the other.
+    if by_text is .None && by_path is .None { return .None }
+    let key = ix.key(item)
+    let by_key = fuzzy_score(key, q)
+    loose = true
+    if by_text is .Some(s) && is_loose(s, q.letters) { by_text = .None }
+    if by_path is .Some(s) && is_loose(s, q.letters) { by_path = .None }
+
+    let score = std.i32.MIN
+    if by_key is .Some(s) { score = 3000 + s.points * 3 }
+    if by_text is .Some(s) { score = std.num.max(score, 1740 + s.points * 2) }
+    if by_path is .Some(s) { score = std.num.max(score, 1080 + s.points) }
+    if score == std.i32.MIN { return .None }
+    if by_key is .Some(_) {
+        score += c.semantic
+        if by_text is .Some(_) { score += 80 }
+    }
+    let at_top = by_path is .Some(_) && by_text is .None && (by_key is .None || names_file(key, path))
+    .Some(Hit { item: item.to_u32(), score, at_top })
+}
+
+/// Whether `key` is the file's own name without its extension.
+priv fn names_file(key: [u8], path: str) -> bool {
+    let base: view str = base_name(path)
+    let stem = base.len() - dot_extension(base).len()
+    stem > 0 && std.text.eq_fold(std.text.from_utf8_lossy(key), base[..stem])
+}
+
+/// Best first: by score, then key, then scan order.
+pub fn Index.compare(ix: Index, a: Hit, b: Hit) -> Ordering {
+    if a.score != b.score { return b.score.cmp(a.score) }
+    let by_key = std.bytes.cmp(ix.key(a.item.to_u64()), ix.key(b.item.to_u64()))
+    if by_key is .Equal { a.item.cmp(b.item) } else { by_key }
+}
+
+/// Whether two items are matches in one line.
+@inline
+priv fn Index.same_line(ix: Index, a: u64, b: u64) -> bool {
+    let x = ix.items[a]
+    let y = ix.items[b]
+    x.start == y.start && x.file == y.file && x.line == y.line
+}
+
+/// Ranks items `from..to`, or `among[from..to]`.
+priv fn Index.rank_range(ix: Index, q: Query, among: Option<[u32]>, from: u64, to: u64) -> Results {
+    let out = Results.default()
+    let file: Option<u32> = .None
+    let path_score: Option<Score> = .None
+    // A pattern can match a line many times. Every such candidate ranks like the one before it.
+    let last: Option<u64> = .None
+    let answer: Option<Hit> = .None
+    let loose = false
+    for i in from..to {
+        let item = match among { .Some(items) => items[i].to_u64(), .None => i }
+        if file != .Some(ix.items[item].file) {
+            file = .Some(ix.items[item].file)
+            path_score = fuzzy_score(ix.path(ix.items[item]), q)
+        }
+        if !(last is .Some(l) && ix.same_line(l, item)) {
+            loose = false
+            answer = ix.rank(item, q, path_score, mut loose)
+        }
+        last = .Some(item)
+        if answer is .Some(hit) { out.hits.push(Hit { item: item.to_u32(), ..hit }) } else if loose { out.loose.push(item.to_u32()) }
+    }
+    ix.sort_range(mut out.hits, 0, 0, SORTED_HITS)
+    out
+}
+
+/// Moves the hits a full sort of `hits[start..]` would put before `split` to before it.
+priv fn Index.partition(ix: Index, mut hits: Vec<Hit>, start: u64, split: u64) {
+    let low = start
+    let high = hits.len()
+    // Enough for any order that is not made to defeat it; then sorting is the way out.
+    let tries: u64 = 64
+    while low < split && split < high {
+        if tries == 0 {
+            std.slice.sort_unstable_by(mut hits.slice_mut(low, high)) { a, b => ix.compare(a, b) }
+            return
+        }
+        tries -= 1
+        let middle = low + (high - low) / 2
+        let pivot = hits[middle]
+        hits.swap(middle, high - 1)
+        let at = low
+        for i in low..high - 1 {
+            if ix.compare(hits[i], pivot) is .Less {
+                hits.swap(at, i)
+                at += 1
+            }
+        }
+        hits.swap(at, high - 1)
+        if at < split { low = at + 1 } else { high = at }
+    }
+}
+
+/// Puts into `hits[from..to]` what a full sort of `hits[start..]` would.
+pub fn Index.sort_range(ix: Index, mut hits: Vec<Hit>, start: u64, from: u64, to: u64) {
+    let end = std.num.min(to, hits.len())
+    if from >= end { return }
+    ix.partition(mut hits, start, from)
+    ix.partition(mut hits, from, end)
+    std.slice.sort_unstable_by(mut hits.slice_mut(from, end)) { a, b => ix.compare(a, b) }
+}
+
+/// Makes sure the hits `from..to` are the ones a full sort would put there.
+pub fn Index.sort_window(ix: Index, mut r: Results, from: u64, to: u64) {
+    let end = std.num.min(to, r.hits.len())
+    let start = std.num.max(from, SORTED_HITS)
+    if start >= end || (start >= r.sorted_from && end <= r.sorted_to) { return }
+    // Some more on either side, so that scrolling on does not come back here for every row.
+    r.sorted_from = std.num.max(start, 2 * SORTED_HITS) - SORTED_HITS
+    r.sorted_to = std.num.min(end + SORTED_HITS, r.hits.len())
+    ix.sort_range(mut r.hits, SORTED_HITS, r.sorted_from, r.sorted_to)
+}
+
+/// The place of `item` in the full order; 0 when it is no hit.
+pub fn Index.position(ix: Index, r: Results, item: u32) -> u64 {
+    let at = r.hits.find_index({ h => h.item == item }) ?? return 0
+    if at < SORTED_HITS { return at }
+    let hit = r.hits[at]
+    let better: u64 = 0
+    for h in r.hits { if ix.compare(h, hit) is .Less { better += 1 } }
+    better
+}
+
+/// Two best-first lists as one.
+priv fn Index.merge(ix: Index, a: [Hit], b: [Hit]) -> Vec<Hit> {
+    let out: Vec<Hit> = Vec.with_capacity(a.len + b.len)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len || j < b.len {
+        if j == b.len || (i < a.len && ix.compare(a[i], b[j]) is .Less) {
+            out.push(a[i])
+            i += 1
+        } else {
+            out.push(b[j])
+            j += 1
+        }
+    }
+    out
+}
+
+/// Adds `more`, what the same query found among other items, to `r`.
+priv fn Index.absorb(ix: Index, mut r: Results, move more: Results) {
+    let Results { hits, loose, .. } = move more
+    let count = r.hits.len()
+    let own = std.num.min(count, SORTED_HITS)
+    let others = std.num.min(hits.len(), SORTED_HITS)
+    // The best of all are among the best of each. The merged list fills the places both came from.
+    let best = ix.merge(r.hits[..own], hits[..others])
+    r.hits.append_move(move hits)
+    for i in 0..own { r.hits[i] = best[i] }
+    for i in 0..others { r.hits[count + i] = best[own + i] }
+    r.loose.append_move(move loose)
+    r.sorted_from = 0
+    r.sorted_to = 0
+}
+
+/// Ranks the items from `from` on, or `among`. From `parallel_from` of them on, threads share the
+/// work.
+pub fn Index.search_with(ix: Index, q: Query, among: Option<[u32]>, from: u64, parallel_from: u64) -> Results needs { std.tasks.Tasks } {
+    let to = match among { .Some(items) => items.len, .None => ix.items.len() }
+    if from >= to { return Results.default() }
+    let count = to - from
+    let chunks = if count < parallel_from { 1 } else { std.num.min(std.tasks.Tasks.width(), count / MIN_CHUNK + 1) }
+    if chunks < 2 { return ix.rank_range(q, among, from, to) }
+    let parts = std.tasks.run_workers<Results>(chunks) { n =>
+        ix.rank_range(q, among, from + n * count / chunks, from + (n + 1) * count / chunks)
+    }
+    let all = Results.default()
+    for part in move parts { ix.absorb(mut all, move part) }
+    all
+}
+
+/// Everything `q`, which must not be empty, finds.
+pub fn Index.search(ix: Index, q: Query) -> Results needs { std.tasks.Tasks } { ix.search_with(q, .None, 0, PARALLEL_FROM) }
+
+/// `Index.search` for a query that extends the one `known` answered.
+pub fn Index.narrow(ix: Index, q: Query, known: Results) -> Results needs { std.tasks.Tasks } {
+    // Going through most items one after another is faster than through a list of them.
+    if known.hits.len() + known.loose.len() > ix.items.len() / 4 { return ix.search(q) }
+    let among = [h.item for h in known.hits]
+    among.append_copy(known.loose)
+    ix.search_with(q, .Some(among.view_of()), 0, PARALLEL_FROM)
+}
+
+/// Brings `known`, which answers `q` for the first `count` items, up to date with the rest.
+pub fn Index.extend_results(ix: Index, q: Query, mut known: Results, count: u64) needs { std.tasks.Tasks } {
+    ix.absorb(mut known, ix.search_with(q, .None, count, PARALLEL_FROM))
+}

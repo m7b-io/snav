@@ -32,22 +32,8 @@ jobs:
           cache: true
           cache_key_prefix: mise-ci-${{ github.event_name == 'pull_request' && 'pr' || github.ref_name }}
 
-      - name: Cache Go and lint artifacts
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-            ~/.cache/golangci-lint
-          key: ${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || github.ref_name }}-go-${{ hashFiles('src/go.mod', 'src/go.sum', 'mise.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || github.ref_name }}-go-
+      - name: Check, lint and test
+        run: mise run ci
 
-      - name: Format check
-        run: mise run fmt-check
-
-      - name: Lint
-        run: mise run lint
-
-      - name: Test
-        run: mise run test
+      - name: Build for Linux and Windows
+        run: mise x -- tools/release-build 0.0.0 linux-amd64 linux-arm64 windows-amd64 windows-arm64

@@ -1,0 +1,35 @@
+namespace snav
+
+priv fn verdict_of(rules: str, path: str, is_dir: bool) -> Option<Verdict> { RuleSet.parse(rules).verdict(path, is_dir) }
+
+test "ignore rules match like Git's" {
+    let ignored: [(str, str); 16] = [
+        ("*.log", "a/b/c.log"), ("build", "x/build"), ("/build", "build"), ("a/b", "a/b"), ("a/**", "a/b/c"),
+        ("**/foo", "foo"), ("**/foo", "a/b/foo"), ("a/**/b", "a/b"), ("a/**/b", "a/x/y/b"), ("f?o", "fxo"),
+        ("[a-c]x", "bx"), ("[!a]x", "bx"), ("*.{js,ts}", "m.ts"), ("\\#x", "#x"), ("a*b*c", "aXbYbZc"), ("foo  ", "foo"),
+    ]
+    for c in ignored { std.test.assert_eq("${c.0} on ${c.1}", verdict_of(c.0, c.1, false) == .Some(.Ignore), true) }
+    let untouched: [(str, str); 10] = [
+        ("/build", "x/build"), ("a/b", "x/a/b"), ("a/**", "a"), ("a*b", "a/b"), ("f?o", "f/o"), ("[a-c]x", "dx"),
+        ("build/", "build"), ("# a", "# a"), ("[a", "[a"), ("a/*/b", "a/b"),
+    ]
+    for c in untouched { std.test.assert_eq("${c.0} on ${c.1}", verdict_of(c.0, c.1, false) is .None, true) }
+}
+
+test "the last matching rule wins" {
+    assert verdict_of("*.log\n!keep.log", "keep.log", false) == .Some(.Keep)
+    assert verdict_of("!keep.log\n*.log", "keep.log", false) == .Some(.Ignore)
+    assert verdict_of("build/", "build", true) == .Some(.Ignore)
+}
+
+test "the global excludes file comes from the core section" {
+    let text = "[user]\n excludesfile = no\n[core]\n\teditor = vi\n\texcludesFile = \"~/ignore\"\n"
+    assert excludes_file_in(text, "/home/me") == .Some("/home/me/ignore")
+    assert excludes_file_in("[core]\n", "/home/me") is .None
+}
+
+test "alternatives in braces may hold braces" {
+    let rules = RuleSet.parse("dir/{foo,{bar,baz}}.go\n{a,b}{1,2}\n{open\n")
+    for path in ["dir/foo.go", "dir/bar.go", "dir/baz.go", "a1", "b2"] { std.test.assert_eq(path, rules.verdict(path, false), .Some(.Ignore)) }
+    for path in ["dir/qux.go", "dir/{bar,baz}.go", "a3"] { std.test.assert_eq(path, rules.verdict(path, false), .None) }
+}

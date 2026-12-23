@@ -1,0 +1,210 @@
+/// `snav`: find a symbol by typing part of its name, and open it.
+namespace snav
+
+/// How long to wait for keys while a scan or a filter is under way, and otherwise.
+priv const BUSY_WAIT_MS: u64 = 16
+/// The same while there is nothing to look at yet.
+priv const EMPTY_WAIT_MS: u64 = 2
+priv const IDLE_WAIT_MS: u64 = 200
+
+priv fn program_name() -> str needs { std.sys.Process } {
+    let path = with_slashes(std.sys.Process.self_path() ?? "snav")
+    base_name(path).to_owned()
+}
+
+/// `path` made absolute. Like a shell, it keeps the symbolic links the user came through.
+priv fn absolute(given: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = with_slashes(given)
+    if is_absolute(path) { return std.path.normalize(path) }
+    let here = with_slashes(std.sys.Fs.resolve(".") ?? "/")
+    let named = std.sys.Env.var("PWD") ?? ""
+    let is_same = named.starts_with("/") && (std.sys.Fs.resolve(named) ?? "") == here
+    std.path.normalize(std.path.join(if is_same { named } else { here }, path))
+}
+
+/// Performs what a key asked for; `false` ends the program.
+priv fn perform(mut app: App, request: Request) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    try {
+        match request {
+            .Nothing => (),
+            .Quit => return false,
+            .Open { file, line, column } => {
+                open_location(file, line, column, app.options.editor_cmd)?
+                return false
+            },
+            .Copy(text) => {
+                copy_text(text)?
+                app.status = "copied $text"
+            },
+            .Paste => app.paste(paste_text()?, std.sys.Clock.now()),
+        }
+    } catch {
+        Refusal { why } => {
+            let what = match request { .Open { .. } => "open", .Copy(_) => "copy", _ => "paste" }
+            app.status = "$what failed: $why"
+        },
+    }
+    true
+}
+
+/// Shows the app and handles keys and scan events until the user is done.
+priv fn run_loop(
+    mut app: App, mut screen: Screen, events: std.sync.Channel<ScanEvent>,
+) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.os.Libc, ConsoleSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    let changed = true
+    let ahead = true
+    loop {
+        let size = screen.size()
+        if size.0 != app.width || size.1 != app.height {
+            app.width = size.0
+            app.height = size.1
+            app.keep_cursor_visible()
+            screen.reset()
+            changed = true
+        }
+        while events.try_recv() is .Ok(event) {
+            changed = true
+            match move event {
+                .Cached { index } => app.on_cached(index, std.sys.Clock.now()),
+                .CacheLoaded => app.is_loading = false,
+                .CacheRefused => app.on_cache_refused(std.sys.Clock.now()),
+                .Found { index } => app.on_found(index, std.sys.Clock.now()),
+                .Finished { error, unreadable } => app.on_finished(error, unreadable, std.sys.Clock.now()),
+            }
+        }
+        if app.filter_due is .Some(due) && std.sys.Clock.now() >= due {
+            app.filter()
+            changed = true
+        }
+        if changed {
+            screen.show(app.draw())?
+            changed = false
+            ahead = true
+        }
+        let is_busy = !app.scan_done || app.filter_due is .Some(_)
+        if ahead && !is_busy { ahead = app.highlight_ahead() }
+        let is_empty = !app.scan_done && app.index.items.is_empty()
+        let wait = if is_empty { EMPTY_WAIT_MS } else if is_busy { BUSY_WAIT_MS } else if ahead { 0 } else { IDLE_WAIT_MS }
+        if app.filter_due is .Some(due) {
+            let now = std.sys.Clock.now()
+            wait = if due <= now { 0 } else { std.num.min(wait, (due - now + 999_999) / 1_000_000) }
+        }
+        let .Some(keys) = screen.keys(wait) else { return }
+        for key in app.admit(keys) {
+            changed = true
+            let request = app.handle(key, std.sys.Clock.now())
+            if !perform(mut app, request) { return }
+        }
+    }
+}
+
+/// Ends the process while `app` is still borrowed. Otherwise it is freed at its last use, and freeing
+/// every candidate takes longer than the user should wait. A failed scan makes this a failure.
+priv fn exit_holding(app: App) needs { std.sys.Process, std.sys.Stdio } {
+    if app.is_failed { std.sys.Stdio.eprintln(app.error) }
+    std.sys.Process.exit(if app.is_failed { 1 } else { 0 })
+    let _ = app.scan_done.black_box()
+}
+
+/// Runs the interface over a scan of `options.root`; answers the exit status.
+priv fn run(move options: Options) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.os.Libc, ConsoleSys, std.os.ExitCleanup, std.tasks.Tasks }
+{
+    let theme = try { Theme.named(options.theme, ColorDepth.detect())? } catch {
+        UnknownTheme { name } => {
+            std.sys.Stdio.eprintln("invalid --theme: unknown theme \"$name\". try one of: nord, dracula, monokai, github, github-dark, solarized-dark, solarized-light, gruvbox, onedark")
+            return 1
+        },
+    }
+    options.root = absolute(options.root)
+    let is_dir = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(options.root))?.kind is .Dir } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !is_dir {
+        std.sys.Stdio.eprintln("not a directory: ${options.root}")
+        return 1
+    }
+    if options.workers == 0 { options.workers = std.num.max(2, std.tasks.Tasks.width()) - 1 }
+    let workers = options.workers
+    let config = ScanConfig {
+        root: options.root.clone(), pattern: options.pattern.clone(),
+        no_ignore: options.no_ignore, exclude_tests: options.exclude_tests,
+    }
+    let user = UserPaths.find()
+    let app = App.new(options, theme)
+    app.is_loading = user.cache is .Some(_)
+    let screen = try { Screen.open()? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("snav needs a terminal")
+            return 1
+        },
+    }
+    let stop = std.sync.Atomic.new(false)
+    let events = std.sync.Channel.new<ScanEvent>(0)
+    let failure: Option<std.sys.IoError> = scope {
+        let scanning = fork {
+            if user.cache is .Some(path) { load_cache(path, config, stop, events) }
+            scan(config, user, workers, stop, events)
+        }
+        let ended = try run_loop(mut app, mut screen, events)
+        screen.close()
+        stop.store(true, .Relaxed)
+        // A scan still running may be writing the cache, so it gets to stop.
+        if app.scan_done && ended is .Ok(_) { exit_holding(app) }
+        scanning.join_ok()
+        if ended is .Ok(_) { exit_holding(app) }
+        ended.err()
+    }
+    std.sync.Channel.release(events)
+    if failure is .Some(e) {
+        std.sys.Stdio.eprintln("snav failed: $e")
+        return 1
+    }
+    0
+}
+
+priv fn update_command(args: [str]) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let program = program_name()
+    if args.len > 0 {
+        if args[0] == "-h" || args[0] == "-help" || args[0] == "--help" {
+            std.sys.Stdio.eprintln(update_usage(program).trim_end())
+            return 0
+        }
+        std.sys.Stdio.eprintln("update does not accept arguments")
+        return 1
+    }
+    try {
+        let dir = install_dir(std.sys.Process.self_path()?)
+        std.sys.Stdio.write_out("updating snav in $dir\n")?
+        run_update(dir)?
+        0
+    } catch {
+        Refusal { why } => {
+            std.sys.Stdio.eprintln("update failed: $why")
+            1
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("update failed: $path: $kind")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, ConsoleSys, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "update" { return update_command(args[1..]) }
+        match move Options.parse(args) {
+            .Run(options) => run(options),
+            .Help => {
+                std.sys.Stdio.eprintln(usage(program_name()).trim_end())
+                0
+            },
+            .Wrong(message) => {
+                std.sys.Stdio.eprintln(message)
+                std.sys.Stdio.eprintln(usage(program_name()).trim_end())
+                2
+            },
+        }
+    }
+}

@@ -6,11 +6,41 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
-  goreleaser:
+  linux:
+    runs-on:
+      group: m7b
+      labels: m7b-linux-arm64
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Setup mise
+        uses: jdx/mise-action@1648a7812b9aeae629881980618f079932869151
+        with:
+          cache: false
+
+      - name: Test
+        run: mise run ci
+
+      - name: Build
+        run: mise x -- tools/release-build "${GITHUB_REF_NAME#v}" linux-amd64 linux-arm64 windows-amd64 windows-arm64
+
+      - name: Keep archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  darwin:
     runs-on:
       group: m7b
       labels: m7b-macos-arm64
@@ -21,13 +51,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          fetch-depth: 0
           persist-credentials: false
 
+      - name: Setup mise
+        uses: jdx/mise-action@1648a7812b9aeae629881980618f079932869151
+        with:
+          cache: false
+
+      - name: Test
+        run: mise run ci
+
       - name: Load release secrets
+        id: secrets
         uses: 1password/load-secrets-action@70062d7a876d3eb6334754fa26efd2fbd90c32f2
         with:
-          export-env: true
+          export-env: false
           version: 2.39.0
         env:
           OP_CONNECT_HOST: https://vault.m7b.io
@@ -38,39 +76,86 @@ jobs:
           MACOS_SIGN_P12: op://n4bct6bnrutlzyhixr2vszfo34/z7xr4455ovgfqz4v33njk7znfi/xnvhe5mawjt3cvqibum3cv6zga
           MACOS_SIGN_PASSWORD: op://n4bct6bnrutlzyhixr2vszfo34/z7xr4455ovgfqz4v33njk7znfi/c0669fbb8623da8f934a2477
 
-      - name: Setup Go
-        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
-        with:
-          go-version-file: src/go.mod
-          cache: false
+      - name: Import signing certificate
+        env:
+          MACOS_SIGN_P12: ${{ steps.secrets.outputs.MACOS_SIGN_P12 }}
+          MACOS_SIGN_PASSWORD: ${{ steps.secrets.outputs.MACOS_SIGN_PASSWORD }}
+          MACOS_NOTARY_KEY_B64: ${{ steps.secrets.outputs.MACOS_NOTARY_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/signing"
+          keychain="$RUNNER_TEMP/signing/snav.keychain-db"
+          password="$(uuidgen)"
+          base64 --decode <<<"$MACOS_SIGN_P12" >"$RUNNER_TEMP/signing/sign.p12"
+          base64 --decode <<<"$MACOS_NOTARY_KEY_B64" >"$RUNNER_TEMP/signing/notary.p8"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/signing/sign.p12" -k "$keychain" -P "$MACOS_SIGN_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          keychains=("$keychain")
+          while IFS= read -r line; do
+            line="${line#*\"}"
+            keychains+=("${line%\"*}")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${keychains[@]}"
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ {print $2; exit}')"
+          [ -n "$identity" ] || { echo "::error::no Developer ID Application identity in the certificate"; exit 1; }
+          echo "MACOS_SIGN_IDENTITY=$identity" >>"$GITHUB_ENV"
 
-      - name: Cache Go release artifacts
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae
-        with:
-          path: |
-            ~/Library/Caches/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-release-go-${{ hashFiles('src/go.mod', 'src/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-release-go-
+      - name: Build
+        env:
+          MACOS_NOTARY_KEY: ${{ runner.temp }}/signing/notary.p8
+          MACOS_NOTARY_KEY_ID: ${{ steps.secrets.outputs.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ steps.secrets.outputs.MACOS_NOTARY_ISSUER_ID }}
+        run: mise x -- tools/release-build "${GITHUB_REF_NAME#v}" darwin-amd64 darwin-arm64
 
-      - name: Setup release tools
+      - name: Remove signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing/snav.keychain-db" || true
+          rm -rf "$RUNNER_TEMP/signing"
+
+      - name: Keep archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: darwin
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [linux, darwin]
+    runs-on:
+      group: m7b
+      labels: m7b-linux-arm64
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Setup mise
         uses: jdx/mise-action@1648a7812b9aeae629881980618f079932869151
         with:
           cache: false
-          install_args: zig ripgrep
+          install: false
 
-      - name: Resolve macOS SDK
-        run: echo "SDK_PATH=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+      - name: Collect archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@cad07c2e89fa2edd6e2d7bab4c1aa38e53f76003
 
-      - name: Setup GoReleaser
-        uses: goreleaser/goreleaser-action@5daf1e915a5f0af01ddbcd89a43b8061ff4f1a89
-        with:
-          distribution: goreleaser
-          version: ~> v2
-          args: release --clean
+      - name: Sign checksums
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz *.zip >checksums.txt
+          cosign sign-blob --yes --bundle=checksums.txt.sigstore.json checksums.txt
+
+      - name: Publish
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: mise x gh@2 -- gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

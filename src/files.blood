@@ -1,0 +1,66 @@
+/// Reading files that may be anything: a repository can hold pipes and devices, and a path can turn
+/// into one after it was listed.
+namespace snav
+
+/// Offsets into a file are kept in 32 bits.
+priv const MAX_FILE_BYTES: u64 = 0xffff_fff0
+priv const SPARE: u64 = 65_536
+
+/// Replaces `data` with the regular file at `rel` below `root`, keeping its storage. A pipe or device
+/// fails at once instead of waiting for a writer. Answers whether that worked.
+pub fn read_below(root: std.os.DirFd, rel: str, mut data: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    data.clear()
+    try {
+        let fd = root.open_at_bytes(rel, std.sys.open_flags(.ReadNonBlock), 0)?
+        defer std.os.close_quiet(move fd)
+        let st = std.sys.stat_meta(fd.fstat()?)
+        if !(st.kind is .File) || st.len > MAX_FILE_BYTES { return false }
+        // Files made up by the kernel say 0 and still have contents.
+        if st.len == 0 { while data.read_from_fd(fd, SPARE)? > 0 { if data.len() > MAX_FILE_BYTES { return false } } } else {
+            // What is added from here on is for the next scan.
+            data.reserve(st.len)
+            let _ = data.read_at(fd.borrow().raw_fd(), 0, st.len)?
+        }
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// The regular file at `path`. A pipe or device fails at once instead of waiting for a writer.
+pub fn read_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES)?
+}
+
+/// `read_file`, or nothing when it cannot be read.
+pub fn read_optional(path: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    try { read_file(path)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+}
+
+/// Turns `data` into UTF-8 text without a byte-order mark. UTF-16 is recognized by its mark.
+pub fn decode_marked(mut data: std.bytes.Bytes) {
+    let b: [u8] = data.view_of()
+    if std.bytes.starts_with(b, b"\xef\xbb\xbf") {
+        data.consume(3)
+        return
+    }
+    let little = std.bytes.starts_with(b, b"\xff\xfe")
+    if !little && !std.bytes.starts_with(b, b"\xfe\xff") { return }
+    let units: Vec<u16> = Vec.with_capacity(b.len / 2)
+    let at: u64 = 2
+    while at + 1 < b.len {
+        units.push(if little { std.bytes.load_u16_le(b, at) } else { std.bytes.load_u16_be(b, at) })
+        at += 2
+    }
+    let text = std.utf16.utf16_to_utf8_lossy(units.view_of())
+    data.clear()
+    data.push_str(text)
+}
+
+/// `path` with `/` between its parts, which Windows takes as well as backslashes. Paths inside snav are
+/// always written so.
+pub fn with_slashes(path: str) -> str { if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() } }
+
+/// Whether `path` starts at a root: `/`, or a drive such as `C:/` on Windows.
+pub fn is_absolute(path: str) -> bool {
+    let b: [u8] = path
+    path.starts_with("/") || (std.os.target() is .Windows && b.len > 2 && b[1] == ':' && b[2] == '/')
+}

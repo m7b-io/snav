@@ -1,0 +1,386 @@
+/// What snav is showing, and how keys, scan results and time change it.
+namespace snav
+
+/// One file's text, split and coloured as rows need it.
+priv struct Source {
+    lang: Lang,
+    lines: Vec<str>,
+    paints: Vec<Option<Vec<Paint>>>,
+}
+
+/// How long new scan results wait to be filtered together.
+priv const REFILTER_NS: u64 = 30_000_000
+
+/// Files kept in memory before starting over.
+priv const MAX_SOURCES: u64 = 256
+
+/// What the event loop must do after a key.
+@derive(Eq, Show)
+pub enum Request {
+    Nothing,
+    Quit,
+    Open { file: str, line: u32, column: u32 },
+    Copy { text: str },
+    Paste,
+}
+
+/// Where the candidate under the cursor points.
+@derive(Eq, Show)
+pub struct Place { pub path: str, pub line: u32, pub column: u32 }
+
+pub struct App {
+    pub options: Options,
+    pub theme: Theme,
+    pub width: u64,
+    pub height: u64,
+    pub field: Field,
+    pub query: Query,
+
+    pub index: Index,
+    /// What the answered query found; unused while that is empty and everything is listed.
+    priv found: Results,
+    pub cursor: u64,
+    pub offset: u64,
+
+    /// Whether `index` is from the last scan. What this one finds then gathers in `fresh`.
+    priv is_cached: bool,
+    priv fresh: Index,
+    pub scan_done: bool,
+    /// Whether the last scan's index is still coming, and so may yet be refused.
+    pub is_loading: bool,
+    /// Keys that wait for it.
+    priv held: Vec<KeyPress>,
+
+    /// When to filter next, in monotonic nanoseconds.
+    pub filter_due: Option<u64>,
+    /// Whether the next filter moves the cursor back to the best match.
+    priv reset_cursor: bool,
+    /// The query and item count that the list shows.
+    priv answered: Query,
+    priv answered_items: u64,
+
+    pub show_preview: bool,
+    priv sources: Map<str, Source>,
+    priv painted: u64,
+
+    pub status: str,
+    pub error: str,
+    /// Whether `error` ended the scan, rather than being about a part of it.
+    pub is_failed: bool,
+}
+
+pub fn App.new(move options: Options, move theme: Theme) -> App {
+    App {
+        show_preview: options.preview, options, theme, width: 0, height: 0,
+        field: Field.new(), query: Query.parse(""),
+        index: Index.new(), found: Results.default(), cursor: 0, offset: 0,
+        is_cached: false, fresh: Index.new(), scan_done: false, is_loading: false, held: [],
+        filter_due: .None, reset_cursor: false, answered: Query.parse(""), answered_items: 0,
+        sources: Map.new(), painted: 0, status: "", error: "", is_failed: false,
+    }
+}
+
+/// How many candidates are listed.
+pub fn App.count(a: App) -> u64 { if a.answered.is_empty() { a.answered_items } else { a.found.hits.len() } }
+
+/// The `i`th candidate listed. Without a query that is every item, in scan order.
+pub fn App.hit(a: App, i: u64) -> Hit {
+    if a.answered.is_empty() { Hit { item: i.to_u32(), score: 0, at_top: false } } else { a.found.hits[i] }
+}
+
+/// Adds the next part of the last scan's index.
+pub fn App.on_cached(mut a: App, move index: Index, now: u64) {
+    a.is_cached = true
+    a.index.append(index)
+    a.status = "using cached index (${a.index.items.len()} symbols)"
+    a.on_more(now)
+}
+
+/// Drops the last scan's index, and the keys that were meant for it.
+pub fn App.on_cache_refused(mut a: App, now: u64) {
+    a.is_loading = false
+    a.held = []
+    if !a.is_cached { return }
+    a.is_cached = false
+    a.status = ""
+    a.replace_index(Index.new(), now)
+}
+
+/// Adds the next scan results.
+pub fn App.on_found(mut a: App, move index: Index, now: u64) {
+    if a.is_cached { a.fresh.append(index) } else {
+        a.index.append(index)
+        a.on_more(now)
+    }
+}
+
+/// Lists new items, or has them filtered soon.
+priv fn App.on_more(mut a: App, now: u64) {
+    if a.query.is_empty() && a.answered.is_empty() {
+        a.answered_items = a.index.items.len()
+    } else if a.filter_due is .None {
+        a.filter_due = .Some(now + REFILTER_NS)
+    }
+}
+
+priv fn App.replace_index(mut a: App, move index: Index, now: u64) {
+    a.index = index
+    a.found = Results.default()
+    a.answered = Query.parse("")
+    a.answered_items = 0
+    a.cursor = 0
+    a.offset = 0
+    a.sources = Map.new()
+    a.painted = 0
+    a.reset_cursor = true
+    a.filter_due = .Some(now)
+}
+
+pub fn App.on_finished(mut a: App, error: Option<str>, unreadable: u64, now: u64) {
+    a.scan_done = true
+    if error is .Some(why) {
+        a.error = why.clone()
+        a.is_failed = true
+        a.fresh = Index.new()
+        return
+    }
+    if unreadable > 0 { a.error = "$unreadable unreadable paths skipped" }
+    if a.is_cached {
+        a.is_cached = false
+        a.replace_index(std.mem.take(mut a.fresh), now)
+        a.status = "index refreshed (${a.index.items.len()} symbols)"
+    }
+}
+
+/// Brings the list up to date with the query and the items found so far.
+pub fn App.filter(mut a: App) needs { std.tasks.Tasks } {
+    a.filter_due = .None
+    let items = a.index.items.len()
+    let same_query = a.query == a.answered
+    if same_query && items == a.answered_items { return }
+    let reset = a.reset_cursor
+    a.reset_cursor = false
+    // In the first row the cursor stays on the best match, elsewhere on the candidate it was moved to.
+    let selected: Option<u32> = if reset || a.cursor == 0 || a.cursor >= a.count() { .None } else { .Some(a.hit(a.cursor).item) }
+
+    if a.query.is_empty() {
+        a.found = Results.default()
+    } else if same_query {
+        a.index.extend_results(a.query, mut a.found, a.answered_items)
+    } else if items == a.answered_items && a.query.extends(a.answered) {
+        a.found = a.index.narrow(a.query, a.found)
+    } else {
+        a.found = a.index.search(a.query)
+    }
+    a.answered = a.query.clone()
+    a.answered_items = items
+
+    a.cursor = 0
+    if selected is .Some(item) { a.cursor = if a.query.is_empty() { item.to_u64() } else { a.index.position(a.found, item) } }
+    if a.cursor == 0 { a.offset = 0 }
+    a.keep_cursor_visible()
+}
+
+/// Columns and rows of the list and of the preview beside it, which is 0 wide when hidden.
+pub fn App.layout(a: App) -> (u64, u64, u64) {
+    let rows = if a.height > 4 { a.height - 3 } else { 1 }
+    if !a.show_preview || a.width < 90 { return (a.width, rows, 0) }
+    let preview = (a.width * 9 + 10) / 20
+    (a.width - preview - 1, rows, preview)
+}
+
+/// How many candidates fit: each takes two rows.
+pub fn App.page(a: App) -> u64 { std.num.max(1, a.layout().1 / 2) }
+
+pub fn App.keep_cursor_visible(mut a: App) {
+    let page = a.page()
+    let count = a.count()
+    if a.cursor >= count { a.cursor = if count == 0 { 0 } else { count - 1 } }
+    if a.cursor < a.offset { a.offset = a.cursor }
+    if a.cursor >= a.offset + page { a.offset = a.cursor - page + 1 }
+    let last_offset = if count > page { count - page } else { 0 }
+    if a.offset > last_offset { a.offset = last_offset }
+    let ahead = a.options.visible_buffer
+    a.index.sort_window(mut a.found, std.num.max(a.offset, ahead) - ahead, a.offset + page + ahead)
+}
+
+/// Where opening the `i`th hit goes.
+pub fn App.place(a: App, i: u64) -> Option<Place> {
+    if i >= a.count() { return .None }
+    let hit = a.hit(i)
+    let c = a.index.items[hit.item.to_u64()]
+    let path = a.index.path(c).to_owned()
+    .Some(if hit.at_top { Place { path, line: 1, column: 1 } } else { Place { path, line: c.line, column: c.column } })
+}
+
+priv fn App.edit(mut a: App, key: KeyPress, now: u64) {
+    let before = a.field.text()
+    a.field.press(key)
+    let after = a.field.text()
+    if after == before { return }
+    a.query = Query.parse(after)
+    a.reset_cursor = true
+    a.filter_due = .Some(now + a.options.debounce_ms * 1_000_000)
+}
+
+/// Puts clipboard text into the query.
+pub fn App.paste(mut a: App, move text: str, now: u64) { a.edit(.Paste(text), now) }
+
+/// Whether `key` acts on the candidate under the cursor.
+priv fn is_choice(key: KeyPress) -> bool { key is .Enter || key == .Ctrl(' ') }
+
+/// Which keys to handle now that `pressed` were. While the last scan's index is coming, a choice waits,
+/// and so does what follows it: only the whole index has the best match, and only a whole one can be
+/// trusted. Leaving never waits.
+pub fn App.admit(mut a: App, move pressed: Vec<KeyPress>) -> Vec<KeyPress> {
+    a.held.append_move(move pressed)
+    let now: Vec<KeyPress> = []
+    let later: Vec<KeyPress> = []
+    for key in move std.mem.take(mut a.held) {
+        if !later.is_empty() && (key is .Escape || key == .Ctrl('c')) { return [key] }
+        if !later.is_empty() || (a.is_loading && is_choice(key)) { later.push(key) } else { now.push(key) }
+    }
+    a.held = later
+    now
+}
+
+/// `App.press`, first filtering for what was typed if `key` acts on the best match.
+pub fn App.handle(mut a: App, key: KeyPress, now: u64) -> Request needs { std.tasks.Tasks } {
+    if is_choice(key) && a.filter_due is .Some(_) { a.filter() }
+    a.press(key, now)
+}
+
+pub fn App.press(mut a: App, key: KeyPress, now: u64) -> Request {
+    let page = a.page()
+    match key {
+        .Escape | .Ctrl('c') => return .Quit,
+        .Up | .Ctrl('p') => if a.cursor > 0 { a.cursor -= 1 },
+        .Down | .Ctrl('n') => a.cursor += 1,
+        .PageUp | .Ctrl('u') => a.cursor = if a.cursor > page { a.cursor - page } else { 0 },
+        .PageDown | .Ctrl('d') => a.cursor += page,
+        .Home => a.cursor = 0,
+        .End => a.cursor = a.count(),
+        .Tab => a.show_preview = !a.show_preview,
+        .Ctrl('v') => return .Paste,
+        .Enter => if a.place(a.cursor) is .Some(at) {
+            return .Open { file: std.path.join(a.options.root, at.path), line: at.line, column: at.column }
+        },
+        .Ctrl(' ') => if a.place(a.cursor) is .Some(at) { return .Copy("${at.path}:${at.line}:${at.column}") },
+        _ => a.edit(key, now),
+    }
+    a.keep_cursor_visible()
+    .Nothing
+}
+
+/// Loads the file at `path`, relative to the root, unless it is in memory already.
+priv fn App.load(mut a: App, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if a.sources.contains(path) { return }
+    if a.sources.len() >= MAX_SOURCES || a.painted > a.options.cache_size {
+        a.sources = Map.new()
+        a.painted = 0
+    }
+    let data = read_file(std.path.join(a.options.root, path))?
+    decode_marked(mut data)
+    let lines = std.text.from_utf8_lossy(data).replace("\r\n", "\n").split("\n")
+    let lang = Lang.detect_script(path, lines[0])
+    let paints: Vec<Option<Vec<Paint>>> = std.Vec.filled(lines.len(), .None)
+    a.sources.insert(path.clone(), Source { lang, lines, paints })
+}
+
+/// The colours of line `number` of the file at `path`, which must be loaded.
+priv fn App.paints(mut a: App, path: str, number: u64) -> Vec<Paint> {
+    let done: Option<Vec<Paint>> = .None
+    if a.sources.get_view(path) is .Some(s) {
+        if s.paints[number - 1] is .Some(known) { return known.clone() }
+        let radius = match a.options.context { .File => a.options.context_radius, .Synthetic => 0 }
+        done = .Some(paint_in_context(s.lang, s.lines, number - 1, radius))
+    }
+    let fresh = done ?? []
+    if a.sources.modify(path, { s => s.paints[number - 1] = .Some(fresh.clone()) }) { a.painted += 1 }
+    fresh
+}
+
+/// The text of a candidate as drawn in the list, `width` cells wide at most.
+pub fn App.candidate_glyphs(mut a: App, item: u64, width: u64) -> Vec<Glyph> needs { std.sys.Fs } {
+    let path = a.index.path(a.index.items[item]).to_owned()
+    let text = std.text.from_utf8_lossy(a.index.text(a.index.items[item]))
+    let number = a.index.items[item].line.to_u64()
+    let lang = a.index.files[a.index.items[item].file.to_u64()].lang
+    let from: Option<u64> = .None
+    // Without context the text itself is all there is to colour.
+    if a.options.context is .File && (try a.load(path)).is_ok() {
+        if a.sources.get_view(path) is .Some(s) && number <= s.lines.len() {
+            // The file may have changed since it was scanned.
+            let line: view str = s.lines[number - 1]
+            if line.ends_with(text) && line.len() > 0 { from = .Some(line.len() - text.len()) }
+        }
+    }
+    let gs = match from {
+        .Some(at) => {
+            let paints = a.paints(path, number)
+            glyphs(text, paints[at..])
+        },
+        .None => {
+            let paints = paint_in_context(lang, [text.clone()], 0, 0)
+            glyphs(text, paints)
+        },
+    }
+    fit(mut gs, width)
+    gs
+}
+
+/// The rows of the preview: line numbers and text, or why there is nothing to show.
+pub struct Preview {
+    pub path: str,
+    pub problem: str,
+    pub first: u64,
+    pub selected: u64,
+    pub lines: Vec<Vec<Glyph>>,
+}
+
+/// The file under the cursor around the selected line, `rows` lines of at most `width` cells.
+pub fn App.preview(mut a: App, rows: u64, width: u64) -> Option<Preview> needs { std.sys.Fs } {
+    let at = a.place(a.cursor)?
+    let out = Preview { path: at.path.clone(), problem: "", first: 1, selected: at.line.to_u64(), lines: [] }
+    try { a.load(at.path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            out.problem = "cannot read ${at.path}: $kind"
+            return .Some(out)
+        },
+    }
+    let count = match a.sources.get_view(at.path) { .Some(s) => s.lines.len(), .None => 0 }
+    let above = rows / 4
+    out.first = if out.selected > above { out.selected - above } else { 1 }
+    if out.first + rows > count + 1 { out.first = if count > rows { count - rows + 1 } else { 1 } }
+    for number in out.first..std.num.min(out.first + rows, count + 1) {
+        let paints = a.paints(at.path, number)
+        let gs = match a.sources.get_view(at.path) { .Some(s) => glyphs(s.lines[number - 1], paints), .None => [] }
+        fit(mut gs, width)
+        out.lines.push(gs)
+    }
+    .Some(out)
+}
+
+/// Colours one row near the visible ones that is not coloured yet; `false` when none is left.
+pub fn App.highlight_ahead(mut a: App) -> bool needs { std.sys.Fs } {
+    // Past this, colouring more would evict what is on screen.
+    if a.painted >= a.options.cache_size || a.options.context is .Synthetic { return false }
+    let ahead = a.options.visible_buffer
+    let from = if a.offset > ahead { a.offset - ahead } else { 0 }
+    for i in from..std.num.min(a.offset + a.page() + ahead, a.count()) {
+        let c = a.index.items[a.hit(i).item.to_u64()]
+        let path = a.index.path(c).to_owned()
+        let number = c.line.to_u64()
+        let is_painted = match a.sources.get_view(path) {
+            .Some(s) => number > s.lines.len() || s.paints[number - 1] is .Some(_),
+            .None => a.sources.len() >= MAX_SOURCES / 2,
+        }
+        if is_painted || !(try a.load(path)).is_ok() { continue }
+        let exists = match a.sources.get_view(path) { .Some(s) => number <= s.lines.len(), .None => false }
+        if exists {
+            let _ = a.paints(path, number)
+            return true
+        }
+    }
+    false
+}

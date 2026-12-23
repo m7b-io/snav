@@ -1,0 +1,135 @@
+namespace snav
+
+/// Every match of `pattern` in `text`, as `start-end`.
+priv fn matches(pattern: str, text: str) -> str fails { BadPattern } {
+    let r = Regex.compile(pattern, RegexOptions {})?
+    let scratch = RegexScratch.new()
+    let out: Vec<str> = []
+    let last: Option<Found> = .None
+    while r.next_match(text, last, mut scratch) is .Some(m) {
+        out.push("${m.start}-${m.end}")
+        last = .Some(m)
+    }
+    std.text.join(out, " ")
+}
+
+priv fn why_bad(pattern: str) -> str {
+    try {
+        let _ = Regex.compile(pattern, RegexOptions {})?
+        ""
+    } catch { BadPattern { why, .. } => why }
+}
+
+test "matches are leftmost and prefer earlier alternatives" {
+    assert matches("a|ab", "abab")? == "0-1 2-3"
+    assert matches("a+", "aabaaa")? == "0-2 3-6"
+    assert matches("a+?", "aab")? == "0-1 1-2"
+    assert matches("x{2,3}", "xxxxx")? == "0-3 3-5"
+    assert matches("(?i:FN)|q", "fn Fn q")? == "0-2 3-5 6-7"
+}
+
+test "empty matches are found between others but never touching one" {
+    assert matches("a*", "baab")? == "0-0 1-3 4-4"
+    assert matches("", "ab")? == "0-0 1-1 2-2"
+    assert matches("(a??)*", "aa")? == "0-0 1-1 2-2"
+}
+
+test "a loop prefers its shortest round even when that reads nothing" {
+    assert matches(r"_(?:\S*?)*a", "_ca_xa")? == "0-3 3-6"
+    assert matches(r"_(?:\S*)*a", "_ca_xa")? == "0-6"
+}
+
+test "classes, escapes and anchors" {
+    assert matches(r"[^a-c\s]+", "abcd e")? == "3-4 5-6"
+    assert matches(r"[[:digit:]_-]+", "a1_-2b")? == "1-5"
+    assert matches(r"^\w+$", "word")? == "0-4"
+    assert matches(r"\bfn\b", "fn fnx xfn")? == "0-2"
+    assert matches(r"\x61\u{62}\.", "ab.")? == "0-3"
+    assert matches(r"\Bb", "ab b")? == "1-2"
+}
+
+test "characters beyond ASCII count as letters only when asked to" {
+    assert matches(r"\w+", "né!")? == "0-3"
+    assert matches("(?i)É", "é")? == "0-2"
+    let ascii = Regex.compile(r"\w+", RegexOptions { unicode: false })?
+    let scratch = RegexScratch.new()
+    assert ascii.find_from("né", 0, mut scratch) == .Some(Found { start: 0, end: 1, group: .None })
+}
+
+test "ill-formed bytes match nothing" {
+    let r = Regex.compile("a.b", RegexOptions {})?
+    let scratch = RegexScratch.new()
+    assert r.find_from(b"a\xffb", 0, mut scratch) is .None
+    assert r.find_from(b"a\xff a\xc3\xa9b", 0, mut scratch) is .Some(_)
+}
+
+test "smart case ignores case until the pattern has an uppercase letter" {
+    let scratch = RegexScratch.new()
+    assert Regex.compile_smart_case("todo")?.find_from("TODO", 0, mut scratch) is .Some(_)
+    assert Regex.compile_smart_case("Todo")?.find_from("TODO", 0, mut scratch) is .None
+    assert Regex.compile_smart_case(r"\Stodo")?.find_from("_TODO", 0, mut scratch) is .Some(_)
+}
+
+test "a pattern that cannot compile says why" {
+    assert why_bad("(a") == "unclosed group"
+    assert why_bad("a)") == "unmatched `)`"
+    assert why_bad("*a") == "nothing to repeat"
+    assert why_bad("[a") == "unclosed character class"
+    assert why_bad("a{3,2}") == "repetition range is backwards"
+    assert why_bad("(?=a)") == "look-around is not supported"
+    assert why_bad(r"(a)\1") == "backreferences are not supported"
+    assert why_bad("((((a{999}){999}){999}){999}){999}") == "pattern is too large"
+    assert why_bad("a{,2}") == "expected a repetition count" && why_bad("a{2, }") == "expected a repetition count"
+    assert why_bad("[[:]") == "unclosed character class"
+    assert why_bad(r"\p{Nope}") == "unknown Unicode property"
+    assert why_bad(r"(?-u:\pL)") == "Unicode properties need the `u` flag"
+    assert why_bad(r"[\w-z]") == "a class cannot begin a range"
+    assert why_bad("(?-u:[é])") == "without the `u` flag, a class holds bytes"
+    assert why_bad("\\") == "pattern ends in a backslash"
+}
+
+test "repeating nothing costs nothing" {
+    assert matches("(?:){1000}{1000}{1000}a", "ba")? == "1-2"
+    assert matches("(?:b{0}){1000}{1000}{1000}a{0}", "a")? == "0-0 1-1"
+}
+
+test "combining marks belong to words" { assert matches(r"^\w+$", "a\u{301}")? == "0-3" }
+
+test "Unicode properties, by any of their names" {
+    for p in [r"\p{Greek}", r"\p{sc=Grek}", r"\p{Script: greek}", r"\p{scx=Greek}", r"\pL", r"\p{gc=Lowercase_Letter}", r"\P{Latin}"] {
+        std.test.assert_eq(p, matches(p, "aσ")?.ends_with("1-3"), true)
+    }
+    assert matches(r"\p{Lu}+", "aÉB")? == "1-4"
+}
+
+test "classes nest and combine" {
+    assert matches(r"[\w&&[^a-m]]+", "abxyz")? == "2-5"
+    assert matches("[a-z--[aeiou]]+", "abcde")? == "1-4"
+    assert matches("[a-c~~b-d]+", "abcd")? == "0-1 3-4"
+    assert matches("[-a]+[]b]", "-a]")? == "0-3"
+    assert matches("[[:^alpha:]]+", "a1-b")? == "1-3"
+}
+
+test "flags for bytes, spacing and line endings" {
+    let r = Regex.compile(r"(?-u:\xff.)\w", RegexOptions {})?
+    let scratch = RegexScratch.new()
+    assert r.find_from(b"a\xff\x80b", 0, mut scratch) == .Some(Found { start: 1, end: 4, group: .None })
+    assert matches("(?x) a b # letters\n c", "abc")? == "0-3"
+    assert matches("(?R)b$", "ab\r")? == "1-2"
+}
+
+test "case is ignored the way Unicode folds it" {
+    assert matches("(?i)k", "kK\u{212a}")? == "0-1 1-2 2-5"
+    assert matches("(?i)[^s]", "sſSx")? == "4-5"
+}
+
+test "edges of words" {
+    assert matches(r"\<a|b\>", "ab ab")? == "0-1 1-2 3-4 4-5"
+    assert matches(r"\b{start}", "ab c")? == "0-0 3-3"
+    assert matches(r"\b{end-half}", "a ")? == "1-1 2-2"
+}
+
+test "blanks around repetition counts mean nothing" {
+    for p in ["a{2,4}", "a{2, 4}", "a{ 2 ,4 }"] { std.test.assert_eq(p, matches(p, "aaaaa")?, "0-4") }
+    assert matches("a{ 2 }", "aaa")? == "0-2"
+}

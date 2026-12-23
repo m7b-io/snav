@@ -1,0 +1,97 @@
+namespace snav
+
+/// An index of one candidate in a file called `name`.
+priv fn found_in(name: str) -> Index {
+    let ix = Index.new()
+    ix.begin_file(name, .Plain)
+    ix.items.push(Candidate { file: 0, line: 1, column: 1, key: .Text { from: 0, to: 0 }, semantic: 0, start: 0, len: 0 })
+    ix
+}
+
+priv fn empty_plan() -> Plan needs { std.sys.Fs } {
+    Plan.new(Rules.above("/root", UserPaths { home: "/", config: "/", cache: .None }))
+}
+
+test "results come in the order of the list, whatever order jobs finish in" (seed: u64) {
+    let state = seed * 7919 + 1
+    let plan = provide { std.sys.MemFs } { empty_plan() }
+    // What each directory was said to hold, and what came out.
+    let contents: Map<str, Vec<str>> = Map.new()
+    let out: Vec<str> = []
+    let running: Vec<Job> = []
+    let added: u64 = 1
+    let taken: u64 = 0
+    while !plan.is_complete() {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        // Several jobs run at once, and any of them may be the next to finish.
+        while running.len() < 5 && plan.take() is .Some(job) {
+            taken += 1
+            running.push(job)
+        }
+        let job = running.swap_remove((state >> 33) % running.len())?
+        let Job { part, work, rules, config_part } = move job
+        match move work {
+            .Search { names, .. } => plan.finish(part, if names[0].contains("empty") { .None } else { .Some(found_in(names[0])) }),
+            .List { dir } => {
+                let l = Listing { works: [], rules: .None, unreadable: false }
+                let inside: Vec<str> = []
+                for i in 0..(if contents.len() > 60 { 0 } else { (state >> 40) % 7 }) {
+                    let kind = (state >> (i + 20)) % 5
+                    let name = "$dir/$i${if kind == 4 { "-empty" } else { "" }}"
+                    if kind < 2 {
+                        l.works.push(.List { dir: name.clone() })
+                    } else {
+                        name.push(if kind == 3 { ".toml" } else { ".go" })
+                        l.works.push(.Search { dir: "", names: [name.clone()], is_config: kind == 3 })
+                    }
+                    inside.push(name)
+                }
+                let _ = contents.insert(dir, inside)
+                added += plan.listed(part, config_part, rules, move l)
+            },
+        }
+        while plan.next_found() is .Some(ix) { out.push(ix.files[0].path.clone()) }
+    }
+    assert plan.take() is .None && plan.next_found() is .None && added == taken
+
+    let want: Vec<str> = []
+    for ending in [".go", ".toml"] {
+        let todo: Vec<str> = [""]
+        while (try todo.pop()).ok() is .Some(name) {
+            if contents.get_view(name) is .Some(inside) {
+                for i in 0..inside.len() { todo.push(inside[inside.len() - 1 - i].clone()) }
+            } else if name.ends_with(ending) && !name.contains("empty") {
+                want.push(name)
+            }
+        }
+    }
+    assert out == want
+}
+
+priv fn only_dirs(dirs: Vec<str>) -> Listing {
+    Listing { works: [Work.List { dir: d.clone() } for d in dirs], rules: .None, unreadable: false }
+}
+
+test "the job whose results come first is handed out first" {
+    let plan = provide { std.sys.MemFs } { empty_plan() }
+    let .Some(root) = plan.take() else { fail std.sys.io(.NotFound, "job") }
+    let _ = plan.listed(root.part, root.config_part, .None, only_dirs(["a", "b", "c"]))
+    let .Some(a) = plan.take() else { fail std.sys.io(.NotFound, "job") }
+    let .Some(b) = plan.take() else { fail std.sys.io(.NotFound, "job") }
+    let _ = plan.listed(b.part, b.config_part, .None, only_dirs(["b/1", "b/2"]))
+    let _ = plan.listed(a.part, a.config_part, .None, only_dirs(["a/1", "a/2"]))
+    let dirs: Vec<str> = []
+    while plan.take() is .Some(job) { if move job.work is .List { dir } { dirs.push(dir) } }
+    assert dirs == ["a/1", "a/2", "b/1", "b/2", "c"]
+}
+
+test "jobs keep their order however deep they are" {
+    let plan = provide { std.sys.MemFs } { empty_plan() }
+    let path = ""
+    for _ in 0u64..200u64 {
+        let .Some(job) = plan.take() else { fail std.sys.io(.NotFound, "job") }
+        assert job.work is .List { dir } && dir == path
+        path = "$path/a"
+        let _ = plan.listed(job.part, job.config_part, .None, only_dirs([path.clone(), "$path-b"]))
+    }
+}

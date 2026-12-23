@@ -11,9 +11,9 @@ Before opening a PR, open or find an issue so we can align on scope and directio
 
 ## Prerequisites
 
-- `mise`
-- ripgrep (`rg`)
-- C toolchain for Tree-sitter grammars (`clang` or `gcc`)
+- [`mise`](https://mise.jdx.dev), which installs the pinned Blood compiler and, on Linux, Clang and lld
+- Linux: GCC and the C library's development files (`build-essential` on Debian and Ubuntu)
+- macOS 15 or later on Apple silicon: the Xcode Command Line Tools
 
 ## Setup
 
@@ -25,7 +25,7 @@ mise install
 
 ## Run the project locally
 
-Run with `go run` via `mise`:
+Build and run with `mise`:
 
 ```bash
 mise run snav -- --root .
@@ -45,7 +45,7 @@ snav --root .
 Use the same checks as CI:
 
 ```bash
-mise run fmt
+mise run check
 mise run lint
 mise run test
 mise run ci

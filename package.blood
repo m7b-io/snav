@@ -1,0 +1,17 @@
+/// `snav`: a terminal symbol finder. It depends on nothing but `std`, so it walks, searches, ranks,
+/// highlights and draws with its own code.
+Package {
+    name: "snav"
+    src: "src"
+    entry: "snav.main"
+    toolchain: "0.0.19"
+    deps: []
+    // No C sources or symbols of our own: `std.os.Libc` is what `poll` and the terminal's
+    // abnormal-exit cleanup go through.
+    ffi: Ffi {
+        symbols: [
+            "GetStdHandle", "GetConsoleMode", "SetConsoleMode", "WaitForSingleObject", "ReadConsoleInputW",
+            "GetConsoleScreenBufferInfo",
+        ]
+    }
+}

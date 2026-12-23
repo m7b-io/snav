@@ -1,0 +1,60 @@
+/// `snav update`: runs the published installer against the directory snav runs from.
+namespace snav
+
+priv const INSTALLER_URL: str = "https://raw.githubusercontent.com/m7b-io/snav/main/install"
+
+pub fn update_usage(program: str) -> str {
+    """
+    Usage of $program update:
+      $program update
+
+    Reinstall the latest snav release into the current executable directory.
+    The command runs the published install script with SNAV_VERSION=latest.
+
+    """
+}
+
+/// The directory that holds `executable`, past any symbolic link to it.
+pub fn install_dir(executable: str) -> str needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(executable) ?? executable.clone()
+    std.path.parent(with_slashes(real)) ?? "."
+}
+
+/// Runs `argv` on the user's own terminal; fails unless it succeeds.
+priv fn run_attached(argv: Vec<str>, extra: [(str, str)]) needs { std.sys.Process, std.sys.Env } fails { Refusal } {
+    let program = argv[0].clone()
+    try {
+        let env = std.sys.Env.snapshot()
+        for e in extra { env = env.set(e.0, e.1)? }
+        let command = std.sys.argv_command(argv)
+        command.stdout = .Inherit
+        command.stderr = .Inherit
+        let entries: Vec<str> = []
+        for e in env.entries_bytes() { entries.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}") }
+        command.env = .Some(entries)
+        let status = std.sys.Process.run_status(command)?.status
+        if status != .Code(0) { fail Refusal { why: "$program failed" } }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { why: "cannot run $program: $kind" },
+        std.Malformed { .. } => fail Refusal { why: "cannot pass the environment to $program" },
+        _ => ?,
+    }
+}
+
+/// Downloads the installer and runs it for `dir`.
+pub fn run_update(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refusal } {
+    let .Some(curl) = std.sys.which("curl", .BinaryOnly) else { fail Refusal { why: "curl is required to update" } }
+    let .Some(bash) = std.sys.which("bash", .BinaryOnly) else { fail Refusal { why: "bash is required to update" } }
+    let temp = with_slashes(std.sys.Env.var(if std.os.target() is .Windows { "TEMP" } else { "TMPDIR" }) ?? "/tmp")
+    let script = std.path.join(temp, "snav-install-${std.sys.Process.pid()}.sh")
+    // Creating it first refuses a file or link someone else left at that name.
+    try { std.sys.Fs.close(move std.sys.Fs.open(script, .CreateNew)?)? } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { why: "cannot create $script: $kind" },
+    }
+    defer { let _ = try std.sys.Fs.remove(script) }
+    run_attached([
+        curl, "--fail", "--show-error", "--silent", "--location", "--proto", "=https", "--tlsv1.2",
+        INSTALLER_URL.clone(), "-o", script.clone(),
+    ], [])?
+    run_attached([bash, script.clone()], [("SNAV_INSTALL_DIR", dir.clone()), ("SNAV_VERSION", "latest")])?
+}

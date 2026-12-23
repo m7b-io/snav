@@ -1,41 +1,33 @@
 [tools]
-go = "1.26.5"
-golangci-lint = "2.12.2"
-ripgrep = "15.2.0"
+"github:anomalyco/blood" = "0.0.19"
+"conda:clang" = { version = "23.1.7", os = ["linux"] }
+"conda:lld" = { version = "23.1.7", os = ["linux"] }
 svu = "3.4.1"
-zig = "0.16.0"
+zig = { version = "0.16.0", os = ["linux"] }
 
-[tasks.fmt]
-description = "Format Go source files"
-run = "gofmt -w ./src"
+[env]
+BLOOD_CC = "{{config_root}}/tools/clang"
 
-[tasks.fmt-check]
-description = "Check Go source formatting"
-run = """
-out="$(gofmt -l ./src)"
-if [ -n "$out" ]; then
-  printf 'gofmt needed for:\n%s\n' "$out"
-  exit 1
-fi
-"""
-
-[tasks.vet]
-description = "Run go vet"
-run = "go -C src vet ./..."
+[tasks.check]
+description = "Type-check the package"
+run = "blood check"
 
 [tasks.lint]
 description = "Run lint checks"
-depends = ["vet"]
-run = "cd src && golangci-lint run ./..."
+run = "blood lint"
 
 [tasks.test]
 description = "Run all tests"
-run = "go -C src test ./..."
+run = "blood test"
 
 [tasks.ci]
-description = "Run CI quality gates"
-depends = ["fmt-check", "lint", "test"]
-run = "printf 'All CI checks passed.\n'"
+description = "Run CI quality gates, one after another: they share one build store"
+run = [
+  "blood check",
+  "blood lint",
+  "blood test",
+  "printf 'All CI checks passed.\n'",
+]
 
 [tasks.release]
 description = "Create and push the next release tag (CI publishes artifacts)"
@@ -90,22 +82,26 @@ printf 'Pushed %s. GitHub Actions release workflow should start now.\n' "$next"
 
 [tasks.bench]
 description = "Run benchmark suite"
-run = "go -C src test ./... -bench . -benchmem"
+run = "blood bench"
+
+[tasks.bench-repo]
+description = "Time a real repository: SNAV_BENCH_ROOT=/path/to/llvm mise run bench-repo"
+run = "blood test --release --show-output --timeout 600 'snav.timings of the repository at SNAV_BENCH_ROOT'"
 
 [tasks.build]
 description = "Build local snav binary"
-run = "mkdir -p bin && go -C src build -buildvcs=false -o ../bin/snav ."
+run = "mkdir -p bin && blood build --lto thin -o bin/snav"
 
 [tasks.link]
-description = "Build macOS arm64 binary and install to ~/.local/bin"
+description = "Build snav and install it to ~/.local/bin"
 depends = ["build"]
 run = "mkdir -p \"$HOME/.local/bin\" && install -m 0755 bin/snav \"$HOME/.local/bin/snav\""
 
 [tasks.snav]
-description = "Run snav via go run"
+description = "Build and run snav"
 raw = true
-run = "go -C src run ."
+run = "blood run --release snav.main --"
 
 [tasks.clean]
 description = "Remove local build output"
-run = "rm -rf bin"
+run = "rm -rf bin dist .blood"

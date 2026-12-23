@@ -1,0 +1,60 @@
+namespace snav
+
+test "declarations in every supported style are found" {
+    for line in [
+        "namespace Symfind.Core;", "module SearchKit", "inline namespace v1 {", "public class SearchIndex : Base {",
+        "public static void Search(string query) {", "data class SearchIndex(val id: Int)", "suspend fun search() = unit",
+        "export default class QueryEngine {", "pub struct GitPanel {", "pub(crate) struct GitPanel {",
+        "pub fn main() void {", "test \"parses config\" {", "  func install(configPath: String) throws {}",
+    ] { std.test.assert_eq(line, is_declaration(line), true) }
+    for line in ["using namespace std;", "return className;", "functional()", "public x", "", "    ", "public main("] {
+        std.test.assert_eq(line, is_declaration(line), false)
+    }
+}
+
+test "configuration entries are found" {
+    for line in [
+        "\"name\": \"snav\",", "root: ./src", "root = ./src", "export APP_ENV=dev", "- name: web", "[tool.mise]", "[[plugins]]",
+        "resource \"aws_instance\" \"web\" {", "terraform {", "<appSettings>", "<add key=\"Main\" value=\"dsn\" />",
+    ] { std.test.assert_eq(line, is_config_entry(line), true) }
+    for line in ["# comment", "{", "func main() {", "resource aws_instance web {", "- just text", "</appSettings>", "return value"] {
+        std.test.assert_eq(line, is_config_entry(line), false)
+    }
+}
+
+/// Fragments that lines are made of, chosen to come close to matching.
+priv const FRAGMENTS: [str; 48] = [
+    "public", "static", "pub", "pub(crate)", "pub(", ")", "class", "func", "type", "test", "native", "data", "async",
+    "Foo", "bar_1", "List<int>", "a[0]", "x?", "(", " ", " ", " ", " ", "\t", "{", "}", ":", "=", "-", "\"", "\"k\"",
+    "\"a\\\"b\"", "'k'", "'", "\\", "<", ">", "/>", "[", "]", "[[a.b]]", "export", "name", "é", "\u{a0}", "\r", ".", ",",
+]
+
+test "the hand-written matchers agree with the patterns they stand for" (seed: u64) {
+    let declaration = Regex.compile(DECLARATION_PATTERN, RegexOptions {})?
+    let config = Regex.compile(CONFIG_PATTERN, RegexOptions {})?
+    let scratch = RegexScratch.new()
+    let state = seed * 7919 + 1
+    for _ in 0u64..4000u64 {
+        let line = ""
+        for _ in 0..(state >> 40) % 9 + 1 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            line.push(FRAGMENTS[(state >> 33) % FRAGMENTS.len()])
+        }
+        std.test.assert_eq("declaration: $line", is_declaration(line), declaration.find_from(line, 0, mut scratch) is .Some(_))
+        std.test.assert_eq("config: $line", is_config_entry(line), config.find_from(line, 0, mut scratch) is .Some(_))
+    }
+}
+
+test "every word with a role gets past the first look at its letter" {
+    for word in [
+        "async", "abstract", "const", "class", "def", "data", "default", "enum", "export", "extern", "extension", "func",
+        "function", "fn", "fun", "final", "impl", "interface", "internal", "inline", "let", "module", "mod", "namespace", "native",
+        "object", "override", "open", "pub", "public", "private", "protected", "protocol", "partial", "record", "readonly",
+        "static", "struct", "sealed", "suspend", "synchronized", "strictfp", "type", "test", "trait", "typealias", "unsafe", "var",
+        "virtual",
+    ] {
+        let b: [u8] = word
+        assert can_begin(b[0]) && role_of(b) != NO_ROLE
+    }
+    for b in b"bghjkqwxyz{A_" { assert !can_begin(b) }
+}

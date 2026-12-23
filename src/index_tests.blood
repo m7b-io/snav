@@ -1,0 +1,223 @@
+namespace snav
+
+/// An index of `(path, line of text)` rows, keyed the way a scan keys them.
+priv fn index_of(rows: [(str, str)]) -> Index {
+    let keys = KeyFinder.new()
+    let ix = Index.new()
+    for i in 0..rows.len {
+        let (path, text) = (rows[i].0.clone(), rows[i].1.clone())
+        ix.begin_file(path, Lang.detect(path))
+        let (start, len) = ix.add_text(text) ?? (0, 0)
+        ix.items.push(Candidate {
+            file: i.to_u32(), line: 7, column: 3, key: keys.find(text, path, Content.of(base_name(path))),
+            semantic: semantic_score(text), start, len,
+        })
+    }
+    ix
+}
+
+priv fn found(ix: Index, query: str) -> Vec<str> needs { std.tasks.Tasks } {
+    [std.text.from_utf8_lossy(ix.text(ix.items[h.item.to_u64()])) for h in ix.search(Query.parse(query)).hits]
+}
+
+priv fn fixture(n: u64) -> Index {
+    let rows: Vec<(str, str)> = []
+    for i in 0..n {
+        rows.push(match i % 4 {
+            0 => ("pkg/mod${i % 100}/file${i % 37}.go", "func Symbol${i}Handler(input$i int) int { return input$i }"),
+            1 => ("src/mod${i % 90}/file${i % 45}.ts", "export const symbol${i}Handler = (input$i: number) => input$i"),
+            2 => ("crates/mod${i % 70}/file${i % 29}.rs", "pub fn symbol${i}_handler(input$i: i64) -> i64 { input$i }"),
+            _ => ("py/mod${i % 60}/file${i % 31}.py", "def symbol_${i}_handler(input_$i): return input_$i"),
+        })
+    }
+    index_of(rows)
+}
+
+test "matching case breaks ties" {
+    let ix = index_of([("a.go", "func myFunc() {}"), ("b.go", "func MyFunc() {}")])
+    provide { std.tasks.PoolTasks } {
+        assert found(ix, "MyF")[0] == "func MyFunc() {}"
+        assert found(ix, "myf")[0] == "func myFunc() {}"
+    }
+}
+
+test "a type outranks a local of the same name" {
+    let ix = index_of([("cat.ts", "let cat = new Cat()"), ("cat.ts", "class Cat {}")])
+    provide { std.tasks.PoolTasks } { assert found(ix, "cat")[0] == "class Cat {}" }
+}
+
+test "an unbroken match in the text outranks a scattered one in the key" {
+    let ix = index_of([
+        ("billing.ts", "type PolarCheckoutLike = {"), ("framework.ts", "export type ValidationCheck = {"),
+        (".mise.toml", "run = \"bun run typecheck\""),
+    ])
+    provide { std.tasks.PoolTasks } {
+        let texts = found(ix, "typechec")
+        assert texts.len() == 3 && texts[0] == "run = \"bun run typecheck\""
+    }
+}
+
+test "a match spread thinly over a long line is no match" {
+    let ix = index_of([
+        ("README.md", "Type: pickForeground(style, baseFG, chroma.KeywordType, chroma.NameClass), PathDir: pickForeground(style, adjustTone(comment, 0))"),
+        ("theme.go", "func TypeDir() {}"),
+    ])
+    provide { std.tasks.PoolTasks } { assert found(ix, "typedir") == ["func TypeDir() {}"] }
+}
+
+test "a query that only matches the path opens the top of the file" {
+    let ix = index_of([("src/internal/highlighter/projection.go", "Type: pickForeground(style)")])
+    provide { std.tasks.PoolTasks } {
+        let hits = ix.search(Query.parse("internal projection")).hits
+        assert hits.len() == 1 && hits[0].at_top
+        let by_line = ix.search(Query.parse("pickFore")).hits
+        assert by_line.len() == 1 && !by_line[0].at_top
+    }
+}
+
+test "a query for the file's own name opens the top of the file" {
+    let ix = index_of([("README.md", "1. `file:line:col`")])
+    ix.items[0].key = .Path { from: 0, to: 6 }
+    provide { std.tasks.PoolTasks } {
+        let hits = ix.search(Query.parse("README")).hits
+        assert hits.len() == 1 && hits[0].at_top
+    }
+}
+
+test "an empty query lists everything in scan order" {
+    provide { std.tasks.PoolTasks } {
+        let app = app_over(Options {})?
+        app.on_found(fixture(10), 0)
+        assert [app.hit(i).item for i in 0..app.count()] == [i for i in 0u32..10u32]
+    }
+}
+
+/// All of `r.hits`, best first.
+priv fn in_order(ix: Index, r: Results) -> Vec<Hit> {
+    let all = r.hits.clone()
+    all.sort_unstable_by { a, b => ix.compare(a, b) }
+    all
+}
+
+/// Whether `r` holds the hits of `all` with the best in place, and puts any others in place on request.
+priv fn is_ranked(ix: Index, r: Results, all: Vec<Hit>) -> bool {
+    let asked = r.clone()
+    let n = all.len()
+    if !(in_order(ix, asked) == all) || !asked.hits[..std.num.min(n, SORTED_HITS)].eq(all[..std.num.min(n, SORTED_HITS)]) { return false }
+    for from in [n - n / 10, n / 2, 200, n - n / 3, 700, 0] {
+        let end = std.num.min(from + 90, n)
+        if from >= end { continue }
+        ix.sort_window(mut asked, from, end)
+        if !asked.hits[from..end].eq(all[from..end]) || !(in_order(ix, asked) == all) { return false }
+        if ix.position(asked, all[from].item) != from { return false }
+    }
+    true
+}
+
+test "narrowing, extending and searching in parallel agree with a plain search" {
+    let ix = fixture(9000)
+    provide { std.tasks.PoolTasks } {
+        for text in ["handler 1", "h", "symbol77", "file3 rs"] {
+            let q = Query.parse(text)
+            let plain = ix.search_with(q, .None, 0, std.u64.MAX)
+            let all = in_order(ix, plain)
+            assert is_ranked(ix, plain, all) && is_ranked(ix, ix.search_with(q, .None, 0, 1), all)
+            assert is_ranked(ix, ix.narrow(q, ix.search(Query.parse(text[..1].clone()))), all) || text.len() == 1
+            for count in [0u64, 100, 6500, 8950] {
+                let known = Results.default()
+                known.hits = [h for h in plain.hits if h.item.to_u64() < count]
+                known.loose = [i for i in plain.loose if i.to_u64() < count]
+                ix.sort_range(mut known.hits, 0, 0, SORTED_HITS)
+                ix.extend_results(q, mut known, count)
+                assert is_ranked(ix, known, all) && known.loose == plain.loose
+            }
+        }
+    }
+}
+
+test "narrowing through the few matches of a shorter query finds the same" {
+    let ix = fixture(9000)
+    let q = Query.parse("77777")
+    provide { std.tasks.PoolTasks } {
+        let known = ix.search(Query.parse("7777"))
+        assert known.hits.len() + known.loose.len() < ix.items.len() / 4
+        let all = in_order(ix, ix.search(q))
+        assert all.len() > 20 && is_ranked(ix, ix.narrow(q, known), all)
+    }
+}
+
+test "scrolling anywhere in a long list shows what a full sort would" {
+    provide { std.tasks.PoolTasks } {
+        let app = app_over(Options {})?
+        app.on_found(fixture(30_000), 0)
+        let _ = app.press(.Paste("s"), 0)
+        app.filter()
+        let all = in_order(app.index, app.found)
+        for key in [KeyPress.End, .PageUp, .Home, .PageDown, .End, .Up] {
+            let _ = app.press(key, 0)
+            for i in app.offset..app.offset + app.page() { assert app.hit(i) == all[i] }
+        }
+        let selected = app.hit(app.cursor).item
+        app.on_found(fixture(3000), 0)
+        app.filter()
+        assert app.hit(app.cursor).item == selected && app.hit(app.cursor) == in_order(app.index, app.found)[app.cursor]
+    }
+}
+
+test "text of single bytes scores the same either way" (seed: u64) {
+    let alphabet: [u8] = b"aAbBcC1_-. /\t"
+    let state = seed * 7919 + 1
+    for _ in 0u64..3000u64 {
+        let text = std.bytes.Bytes.new()
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        for _ in 0..(state >> 40) % 60 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            text.push_byte(alphabet[(state >> 33) % alphabet.len])
+        }
+        for typed in ["a", "Ab", "a b", "abc1", "c_a", "B  .c"] {
+            let q = Query.parse(typed)
+            assert score_ascii(text, q) == score_unicode(text, q)
+        }
+    }
+}
+
+test "a query extends another only by adding to its end" {
+    let hand = Query.parse("hand")
+    assert Query.parse("Handler").extends(hand)
+    assert !hand.extends(Query.parse("handler"))
+    assert !Query.parse("parser").extends(hand)
+    assert !hand.extends(Query.parse(""))
+}
+
+test "positions name the characters a query matched" {
+    assert fuzzy_positions("né_Parse", Query.parse("é p s")) == [1, 3, 6]
+    assert fuzzy_positions("parse", Query.parse("parsed")).is_empty()
+}
+
+test "appending renumbers the files of what is added" {
+    let ix = index_of([("a.go", "func A() {}")])
+    ix.append(index_of([("b.go", "func B() {}")]))
+    assert ix.path(ix.items[1]) == "b.go" && std.bytes.eq(ix.key(1), "B")
+    assert ix.is_sound()
+    ix.items[1].file = 9
+    assert !ix.is_sound()
+    ix.items[1].file = 1
+    ix.items[1].line = 0
+    assert !ix.is_sound()
+    ix.items[1].line = 1
+    ix.items[1].len += 1
+    assert !ix.is_sound()
+    ix.items[1].len -= 1
+    ix.items[1].start = std.u32.MAX
+    assert !ix.is_sound()
+    ix.items[1].start = 0
+    ix.files[1].slab = 2
+    assert !ix.is_sound()
+    ix.files[1].slab = 1
+    ix.files[1].base = 99
+    assert !ix.is_sound()
+    ix.files[1].base = 0
+    assert ix.is_sound()
+    ix.files[0].path = "a/../../b"
+    assert !ix.is_sound()
+}

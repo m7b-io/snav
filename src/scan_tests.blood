@@ -1,0 +1,277 @@
+namespace snav
+
+priv fn nowhere() -> UserPaths { UserPaths { home: "/none", config: "/none", cache: .None } }
+
+/// Writes `files` under `root`, making directories as needed.
+priv fn write_files(root: str, files: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files {
+        let path = std.path.join(root, f.0)
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? root)?
+        std.sys.write_text(path, f.1)?
+    }
+}
+
+/// Runs a whole scan; answers its index and its error.
+priv fn scan_all(config: ScanConfig, user: UserPaths) -> (Index, str) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let stop = std.sync.Atomic.new(false)
+    let events = std.sync.Channel.new<ScanEvent>(0)
+    scan(config, user, 3, stop, events)
+    let all = Index.new()
+    let failure = ""
+    while events.try_recv() is .Ok(event) {
+        match move event {
+            .Found { index } => all.append(index),
+            .Finished { error, .. } => failure = error ?? "",
+            .Cached { .. } | .CacheLoaded | .CacheRefused => (),
+        }
+    }
+    std.sync.Channel.release(events)
+    (all, failure)
+}
+
+/// What a cache holds; `.None` when it is refused.
+priv fn cached(path: str, config: ScanConfig) -> Option<Index> needs { std.sys.Fs, std.tasks.Tasks } {
+    let events = std.sync.Channel.new<ScanEvent>(0)
+    let stop = std.sync.Atomic.new(false)
+    load_cache(path, config, stop, events)
+    let all: Option<Index> = .None
+    while events.try_recv() is .Ok(event) {
+        match move event {
+            .Cached { index } => {
+                let known = std.mem.take(mut all) ?? Index.new()
+                known.append(index)
+                all = .Some(known)
+            },
+            .CacheLoaded => (),
+            _ => all = .None,
+        }
+    }
+    std.sync.Channel.release(events)
+    all
+}
+
+priv fn config_for(root: str) -> ScanConfig { ScanConfig { root: root.clone(), pattern: "", no_ignore: false, exclude_tests: false } }
+
+/// `path:line:column key` for each candidate.
+priv fn listing(ix: Index) -> Vec<str> {
+    [
+        "${ix.path(ix.items[i])}:${ix.items[i].line}:${ix.items[i].column} ${std.text.from_utf8_lossy(ix.key(i))}"
+        for i in 0..ix.items.len()
+    ]
+}
+
+test "declarations come first, then configuration, each by path" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        write_files(root, [
+            ("App/Core/Service.swift", "import Foundation\r\n\r\nfinal class ServiceManager {\r\n  func install(configPath: String) throws {}\r\n}\r\n"),
+            ("App/a.json", "{\n  \"name\": 1\n}\n"),
+            ("z.go", "\u{feff}func Z() {}"),
+            ("notes.txt", "func No() {}\n"),
+            (".env", "KEY=1\n"),
+            (".hidden/a.go", "func Hidden() {}\n"),
+            ("bin.go", "func Binary() {}\n\0"),
+        ])?
+        let (ix, _) = scan_all(config_for(root), nowhere())
+        std.test.assert_eq("listing", std.text.join(listing(ix), "\n"), std.text.join([
+            "App/Core/Service.swift:3:1 ServiceManager", "App/Core/Service.swift:4:1 install", "z.go:1:1 Z",
+            ".env:1:1 KEY", "App/a.json:2:1 name",
+        ], "\n"))
+        assert std.bytes.eq(ix.text(ix.items[1]), "func install(configPath: String) throws {}")
+    }
+}
+
+test "ignore files apply unless told otherwise" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        write_files(root, [
+            (".git/HEAD", ""), (".git/info/exclude", "excluded.go\n"), (".gitignore", "out/\n*.gen.go\n"),
+            ("sub/.gitignore", "!keep.gen.go\n"), ("sub/.ignore", "secret.go\n"),
+            ("a.go", "func A() {}\n"), ("excluded.go", "func E() {}\n"), ("out/b.go", "func B() {}\n"), ("x.gen.go", "func X() {}\n"),
+            ("sub/keep.gen.go", "func Keep() {}\n"), ("sub/secret.go", "func S() {}\n"),
+        ])?
+        let config = config_for(root)
+        assert listing(scan_all(config, nowhere()).0) == ["a.go:1:1 A", "sub/keep.gen.go:1:1 Keep"]
+        config.no_ignore = true
+        assert scan_all(config, nowhere()).0.items.len() == 6
+        // Rules above the scan root count too.
+        assert listing(scan_all(config_for(std.path.join(root, "sub")), nowhere()).0) == ["keep.gen.go:1:1 Keep"]
+    }
+}
+
+test "tests can be left out" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        write_files(root, [
+            ("contest.go", "func A() {}\n"), ("latest/b.go", "func B() {}\n"), ("a_test.go", "func T() {}\n"), ("tests/c.go", "func C() {}\n"),
+            ("x/__tests__/d.ts", "class D {}\n"), ("e.spec.ts", "class E {}\n"), ("test_f.py", "def f(): pass\n"),
+        ])?
+        let config = ScanConfig { exclude_tests: true, ..config_for(root) }
+        assert listing(scan_all(config, nowhere()).0) == ["contest.go:1:1 A", "latest/b.go:1:1 B"]
+    }
+}
+
+test "a pattern of one's own searches every file, once per match" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        write_files(root, [("a.txt", "one\n  todo: x TODO\n"), ("b.json", "{\"k\": 1}\n")])?
+        let config = ScanConfig { pattern: "todo", ..config_for(root) }
+        let (ix, _) = scan_all(config, nowhere())
+        assert [c.column for c in ix.items] == [3, 11]
+        assert std.bytes.eq(ix.text(ix.items[0]), "todo: x TODO")
+        config.pattern = "("
+        assert scan_all(config, nowhere()).1 == "invalid --pattern at byte 0: unclosed group"
+    }
+}
+
+test "a finished scan is cached for the same settings only" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let root = std.path.join(dir.path(), "src")
+        let cache = std.path.join(dir.path(), "cache/index")
+        write_files(root, [("a.go", "func A() {}\n"), ("b.ts", "export const b = 1\n"), ("c.toml", "k = 1\n")])?
+        let config = config_for(root)
+        let (ix, _) = scan_all(config, UserPaths { cache: .Some(cache.clone()), ..nowhere() })
+        assert ix.items.len() == 3
+        assert cached(cache, config) == .Some(ix)
+        assert std.sys.Fs.stat(cache)?.mode & 0o777 == 0o600
+        assert cached(cache, ScanConfig { exclude_tests: true, ..config.clone() }) is .None
+        assert cached(cache, config_for("/elsewhere")) is .None
+
+        let bytes = std.sys.Fs.read(cache)?
+        bytes.truncate(bytes.len() - 3)
+        std.sys.Fs.write(cache, bytes)?
+        assert cached(cache, config) is .None
+        std.sys.write_text(cache, "junk")?
+        assert cached(cache, config) is .None
+        assert cached(std.path.join(root, "missing"), config) is .None
+    }
+}
+
+test "a pipe where a file should be is skipped, not waited for" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        write_files(root, [("a.go", "func A() {}\n")])?
+        let _ = std.sys.Process.run(std.sys.argv_command(["mkfifo", "$root/.ignore", "$root/b.go"]))?
+        assert listing(scan_all(config_for(root), nowhere()).0) == ["a.go:1:1 A"]
+        assert (try read_file("$root/b.go")).is_err()
+    }
+}
+
+test "files are listed by their whole path, also where a directory's name begins like a file's" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        let sources: Vec<str> = [
+            "a.go", "a/b.go", "a/b/c.go", "a/b-c.go", "a/b0/x.go", "a-b/x.go", "a+/x.go", "a0.go", "a!/z.go", "A/a.go", "é/x.go", "é.go",
+            "a/b/c/d/e.go", "a/b.c/x.go", "z/z.go",
+        ]
+        for i in 0u64..40u64 { sources.push("a/many$i.go") }
+        let configs: Vec<str> = ["a.toml", "a/b.toml", "a-b/c.toml", "0.json", "z/a.yaml"]
+        for p in sources { write_files(root, [(p.clone(), "func F() {}\n")])? }
+        for p in configs { write_files(root, [(p.clone(), "k = 1\n")])? }
+        let (ix, _) = scan_all(config_for(root), nowhere())
+        sources.sort()
+        configs.sort()
+        for p in configs { sources.push(p.clone()) }
+        assert [f.path.clone() for f in ix.files] == sources
+    }
+}
+
+test "a cache with any byte changed is refused" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let root = std.path.join(dir.path(), "src")
+        let cache = std.path.join(dir.path(), "index")
+        write_files(root, [("a/é.go", "func Aé() {}\ntype B struct {}\n"), ("b.ts", "export const b = 1\n"), ("c.toml", "k = 1\n")])?
+        let config = config_for(root)
+        let _ = scan_all(config, UserPaths { cache: .Some(cache.clone()), ..nowhere() })
+        let good = std.sys.Fs.read(cache)?
+        assert cached(cache, config) is .Some(_)
+        let state = seed * 7919 + 1
+        for _ in 0u64..400u64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let bytes = good.clone()
+            for i in 0..1 + (state >> 60) % 3 { bytes[(state >> (20 + i)) % bytes.len()] = (state >> (40 + i) & 0xff).to_u8() }
+            if state >> 63 == 1 { bytes.truncate((state >> 21) % bytes.len()) }
+            std.sys.Fs.write(cache, bytes)?
+            assert bytes == good || cached(cache, config) is .None
+        }
+    }
+}
+
+test "the pieces of a cache cover all of it" {
+    for blocks in [1u64, 2, 31, 32, 33, 64, 65, 1000, 28_001] {
+        let pieces = piece_count(blocks)
+        assert piece_start(blocks, 0, pieces) == 0 && piece_start(blocks, pieces, pieces) == blocks
+        for i in 0..pieces { assert piece_start(blocks, i, pieces) < piece_start(blocks, i + 1, pieces) }
+    }
+}
+
+test "what killed scans left beside the cache is removed, but nothing in use" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let home = dir.path().clone()
+        write_files(home, [("src/a.go", "func A() {}\n"), ("c/.index.blood-tmp-1-2", "old"), ("c/.index.blood-tmp-3-4", "new"), ("c/other", "old"), ("c/.index.keep", "old"), ("c/.index.blood-tmp-1-x", "old")])?
+        let _ = std.sys.Process.run(std.sys.argv_command(["touch", "-t", "202001010000", "$home/c/.index.blood-tmp-1-2", "$home/c/other", "$home/c/.index.keep", "$home/c/.index.blood-tmp-1-x"]))?
+        let _ = scan_all(config_for("$home/src"), UserPaths { cache: .Some("$home/c/index"), ..nowhere() })
+        let left = [e.name.clone() for e in std.sys.Fs.list("$home/c")?]
+        left.sort()
+        assert left == [".index.blood-tmp-1-x", ".index.blood-tmp-3-4", ".index.keep", "index", "other"]
+    }
+}
+
+test "a cache is not taken for another root's when its head is altered" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let home = dir.path().clone()
+        write_files(home, [("r1/a.go", "func A() {}\n")])?
+        let _ = scan_all(config_for("$home/r1"), UserPaths { cache: .Some("$home/index"), ..nowhere() })
+        let bytes = std.sys.Fs.read("$home/index")?
+        let at = std.bytes.find(bytes, 0, bytes.len(), "/r1")
+        bytes[at + 2] = '2'
+        std.sys.Fs.write("$home/index", bytes)?
+        assert cached("$home/index", config_for("$home/r2")) is .None
+    }
+}
+
+test "a root that cannot be opened is an error and keeps the cache" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let home = dir.path().clone()
+        write_files(home, [("index", "precious")])?
+        let (ix, error) = scan_all(config_for("$home/gone"), UserPaths { cache: .Some("$home/index"), ..nowhere() })
+        assert ix.items.is_empty() && error.starts_with("cannot open") && std.sys.Fs.read_text("$home/index")? == "precious"
+    }
+}
+
+test "every match in a long line is listed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        let line = "let many = "
+        for _ in 0u64..3000u64 { line.push("x") }
+        write_files(root, [("a.js", line)])?
+        let (ix, _) = scan_all(ScanConfig { pattern: "x", ..config_for(root) }, nowhere())
+        assert ix.items.len() == 3000 && ix.items[2999].column == 3011
+        let r = ix.search(Query.parse("many"))
+        assert r.hits.len() == 3000 && r.hits[0].item == 0 && r.hits[255].item == 255
+    }
+}

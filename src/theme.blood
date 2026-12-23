@@ -1,0 +1,177 @@
+/// Named colours, and writing them as terminal escape codes.
+namespace snav
+
+/// What a colour is used for. The order is that of the columns in `THEMES`.
+@derive(Copy, Eq, Show)
+pub enum Ink {
+    Text,
+    InputBackground,
+    SelectionBackground,
+    Muted,
+    Dim,
+    PathDir,
+    PathFile,
+    PathMeta,
+    Header,
+    Accent,
+    Keyword,
+    Type,
+    Function,
+    String,
+    Number,
+    Comment,
+    Operator,
+    Error,
+}
+
+priv fn Ink.column(ink: Ink) -> u64 {
+    match ink {
+        .Text => 0,
+        .InputBackground => 1,
+        .SelectionBackground => 2,
+        .Muted => 3,
+        .Dim => 4,
+        .PathDir => 5,
+        .PathFile => 6,
+        .PathMeta => 7,
+        .Header => 8,
+        .Accent => 9,
+        .Keyword => 10,
+        .Type => 11,
+        .Function => 12,
+        .String => 13,
+        .Number => 14,
+        .Comment => 15,
+        .Operator => 16,
+        .Error => 17,
+    }
+}
+
+/// How many colours the terminal can show.
+@derive(Copy, Eq, Show)
+pub enum ColorDepth { None, Basic, Palette, True }
+
+pub struct Theme {
+    priv colors: [u32; 18],
+    priv depth: ColorDepth,
+}
+
+/// How a run of text is drawn.
+@derive(Copy, Eq)
+pub struct Look {
+    pub ink: Ink = .Text,
+    pub background: Option<Ink> = .None,
+    pub bold: bool = false,
+    pub underline: bool = false,
+    pub faint: bool = false,
+    pub reverse: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct UnknownTheme { pub name: str }
+
+pub fn Theme.named(name: str, depth: ColorDepth) -> Theme fails { UnknownTheme } {
+    let asked = std.text.ascii_lower_str(name.trim())
+    let wanted = match asked {
+        "" => "nord",
+        "solarized" => "solarized-dark",
+        "one-dark" => "onedark",
+        _ => asked,
+    }
+    for t in THEMES {
+        if t.0 == wanted { return Theme { colors: t.1, depth } }
+    }
+    fail UnknownTheme { name: name.trim() }
+}
+
+/// What the environment says about colour, as terminals and `NO_COLOR` announce it.
+pub fn ColorDepth.detect() -> ColorDepth needs { std.sys.Env } {
+    if !(std.sys.Env.var("NO_COLOR") ?? "").is_empty() { return .None }
+    let term = std.sys.Env.var("TERM") ?? ""
+    if term == "dumb" { return .None }
+    let announced = std.text.ascii_lower_str(std.sys.Env.var("COLORTERM") ?? "")
+    if announced == "truecolor" || announced == "24bit" { return .True }
+    if term.contains("kitty") || term.contains("ghostty") || term.contains("direct") { return .True }
+    if term.contains("256color") || !announced.is_empty() { .Palette } else { .Basic }
+}
+
+priv fn channel(rgb: u32, shift: u32) -> i64 { ((rgb >> shift) & 0xff).to_i64() }
+
+priv fn distance(a: u32, b: u32) -> i64 {
+    let r = channel(a, 16) - channel(b, 16)
+    let g = channel(a, 8) - channel(b, 8)
+    let bl = channel(a, 0) - channel(b, 0)
+    r * r * 2 + g * g * 4 + bl * bl * 3
+}
+
+priv const CUBE_LEVELS: [u32; 6] = [0, 95, 135, 175, 215, 255]
+
+/// The nearest of xterm's 256 colours past the first sixteen, which users redefine.
+pub fn nearest_palette(rgb: u32) -> u32 {
+    let best: u32 = 16
+    let best_distance = std.i64.MAX
+    for i in 16u32..256u32 {
+        let color = if i >= 232 {
+            (8 + (i - 232) * 10) * 0x01_0101
+        } else {
+            let n = i - 16
+            (CUBE_LEVELS[(n / 36).to_u64()] << 16) | (CUBE_LEVELS[(n / 6 % 6).to_u64()] << 8) | CUBE_LEVELS[(n % 6).to_u64()]
+        }
+        let d = distance(rgb, color)
+        if d < best_distance {
+            best = i
+            best_distance = d
+        }
+    }
+    best
+}
+
+priv const BASIC_COLORS: [u32; 16] = [
+    0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+    0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+]
+
+priv fn nearest_basic(rgb: u32) -> u32 {
+    let best: u32 = 0
+    for i in 1u32..16u32 {
+        if distance(rgb, BASIC_COLORS[i.to_u64()]) < distance(rgb, BASIC_COLORS[best.to_u64()]) { best = i }
+    }
+    best
+}
+
+priv fn Theme.push_color(t: Theme, mut out: std.bytes.Bytes, ink: Ink, background: bool) {
+    let rgb = t.colors[ink.column()]
+    match t.depth {
+        .None => (),
+        .True => {
+            out.push_str(if background { ";48;2" } else { ";38;2" })
+            for shift in [16u32, 8u32, 0u32] {
+                out.push_byte(';')
+                out.push_u64(((rgb >> shift) & 0xff).to_u64())
+            }
+        },
+        .Palette => {
+            out.push_str(if background { ";48;5;" } else { ";38;5;" })
+            out.push_u64(nearest_palette(rgb).to_u64())
+        },
+        .Basic => {
+            let i = nearest_basic(rgb).to_u64()
+            let base: u64 = if background { 40 } else { 30 }
+            out.push_byte(';')
+            out.push_u64(if i < 8 { base + i } else { base + 60 + i - 8 })
+        },
+    }
+}
+
+/// Writes the escape code that switches to `look` from any other.
+pub fn Theme.push_look(t: Theme, mut out: std.bytes.Bytes, look: Look) {
+    out.push_str("\x1b[0")
+    if look.bold { out.push_str(";1") }
+    if look.faint { out.push_str(";2") }
+    if look.underline { out.push_str(";4") }
+    // Without colours, this is what shows the selection.
+    if look.reverse || (t.depth is .None && look.background == .Some(.SelectionBackground)) { out.push_str(";7") }
+    t.push_color(mut out, look.ink, false)
+    if look.background is .Some(ink) { t.push_color(mut out, ink, true) }
+    out.push_byte('m')
+}

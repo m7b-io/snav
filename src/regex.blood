@@ -1,0 +1,1075 @@
+/// Regular expressions for `--pattern` and for key extraction: a parser, a compiler to a small
+/// instruction set, and a Pike VM. Matching never backtracks, so its time is linear in the line.
+///
+/// The dialect is that of Rust's `regex` crate, and so ripgrep's, except for `\p{age=..}` and the
+/// segmentation properties. Like there, look-around and backreferences do not exist.
+namespace snav
+
+/// A pattern this engine cannot compile, and why.
+@derive(Eq, Show)
+pub struct BadPattern { pub at: u64, pub why: str }
+
+@derive(Copy)
+pub struct RegexOptions {
+    /// Whether `\w`, `\s`, `\d` and `\b` know letters, spaces and digits beyond ASCII.
+    pub unicode: bool = true,
+    pub ignore_case: bool = false,
+}
+
+/// Byte offsets of a match and of its first capture group.
+@derive(Copy, Eq, Show)
+pub struct Found {
+    pub start: u64,
+    pub end: u64,
+    pub group: Option<(u64, u64)>,
+}
+
+// A set of characters is a `Vec<(u32, u32)>` of ranges with both ends included, sorted and apart
+// once `normalize` has run.
+
+/// The characters one step may read. ASCII membership is a bitmap; the rest is searched.
+priv struct CharSet {
+    low: u64,
+    high: u64,
+    /// What it holds past ASCII.
+    wide: Vec<(u32, u32)>,
+    /// Reads one byte, whatever character it is part of.
+    bytes: bool,
+}
+
+/// A place between characters. `unicode` says which characters count as part of a word.
+@derive(Copy)
+priv enum Edge {
+    TextStart,
+    TextEnd,
+    /// `^` and `$` where `\r` ends a line too.
+    TextStartCrlf,
+    TextEndCrlf,
+    Word { unicode: bool },
+    NotWord { unicode: bool },
+    WordStart { unicode: bool },
+    WordEnd { unicode: bool },
+    NoWordBefore { unicode: bool },
+    NoWordAfter { unicode: bool },
+}
+
+priv enum Node {
+    Empty,
+    Set { set: u32 },
+    At { edge: Edge },
+    Both { items: Vec<Node> },
+    Either { items: Vec<Node> },
+    Repeat { item: Vec<Node>, min: u32, max: Option<u32>, greedy: bool },
+    Capture { item: Vec<Node>, index: u32 },
+}
+
+@derive(Copy)
+priv enum Inst {
+    Set { set: u32 },
+    At { edge: Edge },
+    /// Tries `first`, then `second`.
+    Split { first: u32, second: u32 },
+    Jump { to: u32 },
+    Save { slot: u32 },
+    Match,
+}
+
+pub struct Regex {
+    priv code: Vec<Inst>,
+    priv sets: Vec<CharSet>,
+    /// Every match begins at the start of the text.
+    priv anchored: bool,
+    /// ASCII bytes a match can begin with; `first_any` when an empty match or a wide start is possible.
+    priv first_low: u64,
+    priv first_high: u64,
+    priv first_any: bool,
+}
+
+priv const UNSET: u32 = 0xffff_ffff
+/// What an ill-formed byte decodes to; no set contains it.
+priv const NO_CHAR: u32 = 0xffff_ffff
+priv const MAX_CODE: u64 = 200_000
+priv const MAX_REPEAT: u32 = 200_000
+priv const LAST_CHAR: u32 = 0x10_ffff
+priv const MAX_NESTING: u32 = 200
+
+@derive(Copy)
+priv struct Thread {
+    pc: u32,
+    /// Bytes left of the character it has read; it moves on when they have passed.
+    rest: u32,
+    start: u32, group_start: u32, group_end: u32,
+}
+
+/// Working storage for `Regex.find_from`, reusable across calls and patterns.
+pub struct RegexScratch {
+    priv now: Vec<Thread>,
+    priv next: Vec<Thread>,
+    priv stack: Vec<Thread>,
+    /// The step at which each instruction was last queued.
+    priv seen: Vec<u32>,
+    priv step: u32,
+}
+
+pub fn RegexScratch.new() -> RegexScratch {
+    RegexScratch { now: [], next: [], stack: [], seen: [], step: 0 }
+}
+
+/// The character at `at` and its length in bytes; an ill-formed byte is `NO_CHAR`, one byte long.
+@inline
+pub fn char_at(text: [u8], at: u64) -> (u32, u64) {
+    let b = text[at]
+    if b < 0x80 { return (b.to_u32(), 1) }
+    try {
+        let d = std.bytes.decode_utf8_at(text, at)?
+        let c: u32 = d.c
+        (c, d.len)
+    } catch {
+        std.Malformed { .. } => (NO_CHAR, 1),
+    }
+}
+
+/// The last character before `at`, or `NO_CHAR`.
+priv fn char_before(text: [u8], at: u64) -> u32 {
+    if at == 0 { return NO_CHAR }
+    let from = at - 1
+    if text[from] < 0x80 { return text[from].to_u32() }
+    let back: u64 = 1
+    while back < 4 && from > 0 && (text[from] & 0xc0) == 0x80 {
+        from -= 1
+        back += 1
+    }
+    // Stray bytes after a whole character are passed over, as ripgrep does; the one before a line
+    // is the end of the last.
+    if from == 0 && (text[0] & 0xc0) == 0x80 && back < 4 { return '\n' }
+    char_at(text[..at], from).0
+}
+
+/// Whether one of the sorted `ranges` holds `c`.
+priv fn in_ranges(ranges: [(u32, u32)], c: u32) -> bool {
+    let i = std.slice.partition_point(ranges, { r => r.0 <= c })
+    i > 0 && c <= ranges[i - 1].1
+}
+
+pub fn is_word_char(c: u32, unicode: bool) -> bool {
+    if c < 0x80 { return std.text.is_ascii_alnum(c.to_u8()) || c == '_' }
+    unicode && in_ranges(WORD_RANGES, c)
+}
+
+pub fn is_space_char(c: u32, unicode: bool) -> bool {
+    if c < 0x80 { return c == ' ' || (c >= 9 && c <= 13) }
+    unicode && is_scalar(c) && std.text.is_whitespace(std.text.Char(c))
+}
+
+pub fn is_scalar(c: u32) -> bool { c < 0xd800 || (c > 0xdfff && c < 0x11_0000) }
+
+/// Sorts ranges and joins those that touch.
+priv fn normalize(move ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<(u32, u32)> = []
+    for r in ranges {
+        let n = out.len()
+        if n > 0 && r.0 <= out[n - 1].1 + 1 {
+            if r.1 > out[n - 1].1 { out[n - 1].1 = r.1 }
+        } else {
+            out.push(r)
+        }
+    }
+    out
+}
+
+/// Everything up to `last` that normalized `ranges` leave out.
+priv fn invert(ranges: Vec<(u32, u32)>, last: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let next: u32 = 0
+    for r in ranges {
+        if r.0 > last { break }
+        if r.0 > next { out.push((next, r.0 - 1)) }
+        next = r.1 + 1
+    }
+    if next <= last { out.push((next, last)) }
+    out
+}
+
+priv fn union(a: Vec<(u32, u32)>, b: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let both = a.clone()
+    both.append_copy(b)
+    normalize(move both)
+}
+
+priv fn intersection(a: Vec<(u32, u32)>, b: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    invert(union(invert(a, LAST_CHAR), invert(b, LAST_CHAR)), LAST_CHAR)
+}
+
+/// Adds the other cases of every letter in normalized `ranges`.
+priv fn fold_case(ranges: Vec<(u32, u32)>, unicode: bool) -> Vec<(u32, u32)> {
+    let out = ranges.clone()
+    for c in 65u32..91u32 {
+        if in_ranges(ranges, c) || in_ranges(ranges, c + 32) {
+            out.push((c, c))
+            out.push((c + 32, c + 32))
+        }
+    }
+    if unicode {
+        let cased = property("changeswhencasemapped") ?? []
+        let folds: Set<u32> = Set.new()
+        for r in cased {
+            for c in r.0..=r.1 { if in_ranges(ranges, c) { let _ = folds.insert(fold_scalar(c)) } }
+        }
+        if folds.len() > 0 {
+            for r in cased {
+                for c in r.0..=r.1 { if folds.contains(fold_scalar(c)) { out.push((c, c)) } }
+            }
+        }
+    }
+    normalize(move out)
+}
+
+priv fn fold_scalar(c: u32) -> u32 { std.text.fold_char(std.text.Char(c)) }
+
+/// The set `\p{name}` names. `name` is lowercase, without spaces, `_` or `-`.
+priv fn property(name: str) -> Option<Vec<(u32, u32)>> {
+    let i = PROPERTY_NAMES.partition_point({ row => row.0 < name })
+    if i == PROPERTY_NAMES.len() || PROPERTY_NAMES[i].0 != name { return .None }
+    let out: Vec<(u32, u32)> = []
+    let value: u32 = 0
+    let shift: u32 = 0
+    let from: Option<u32> = .None
+    let packed: [u8] = PROPERTY_SETS[PROPERTY_NAMES[i].1.to_u64()]
+    for b in packed {
+        let digit = (b - '?').to_u32()
+        value += (digit & 31) << shift
+        shift += 5
+        if digit >= 32 { continue }
+        shift = 0
+        if from is .Some(first) {
+            out.push((first, value))
+            from = .None
+        } else {
+            from = .Some(value)
+        }
+    }
+    .Some(out)
+}
+
+/// `\w`, `\s` or `\d`.
+priv fn perl_class(kind: u8, unicode: bool) -> Vec<(u32, u32)> {
+    match kind {
+        'w' => if unicode { WORD_RANGES.to_vec() } else { [(48, 57), (65, 90), (95, 95), (97, 122)] },
+        's' => if unicode { property("whitespace") ?? [] } else { [(9, 13), (32, 32)] },
+        _ => if unicode { property("nd") ?? [] } else { [(48, 57)] },
+    }
+}
+
+priv fn CharSet.of(ranges: Vec<(u32, u32)>, bytes: bool) -> CharSet {
+    let s = CharSet { low: 0, high: 0, wide: [], bytes }
+    for r in ranges {
+        for c in r.0..std.num.min(r.1 + 1, 128) {
+            if c < 64 { s.low |= 1u64 << c } else { s.high |= 1u64 << (c - 64) }
+        }
+        if r.1 >= 128 { s.wide.push((std.num.max(r.0, 128), r.1)) }
+    }
+    s
+}
+
+@inline
+priv fn CharSet.has(s: CharSet, c: u32) -> bool {
+    if c < 64 { return ((s.low >> c) & 1) == 1 }
+    if c < 128 { return ((s.high >> (c - 64)) & 1) == 1 }
+    is_scalar(c) && in_ranges(s.wide, c)
+}
+
+/// What `(?flags)` changes, until the group they are in ends.
+@derive(Copy)
+priv struct Flags {
+    ignore_case: bool = false,
+    dot_all: bool = false,
+    lazy: bool = false,
+    unicode: bool = true,
+    /// `x`: blanks and `#` comments in the pattern mean nothing.
+    spaced: bool = false,
+    /// `R`: lines may end in `\r\n`.
+    crlf: bool = false,
+}
+
+priv struct Parser {
+    src: Vec<u8>,
+    at: u64,
+    sets: Vec<CharSet>,
+    captures: u32,
+    depth: u32,
+    flags: Flags,
+    has_literal: bool,
+    has_upper: bool,
+}
+
+priv fn Parser.new(pattern: str, options: RegexOptions) -> Parser {
+    Parser {
+        src: std.bytes.of_str(pattern), at: 0, sets: [], captures: 0, depth: 0,
+        flags: Flags { ignore_case: options.ignore_case, unicode: options.unicode },
+        has_literal: false, has_upper: false,
+    }
+}
+
+/// Under the `x` flag, moves past blanks and comments.
+priv fn Parser.skip_blanks(mut p: Parser) {
+    while p.flags.spaced && !p.done() {
+        let (c, len) = char_at(p.src.view_of(), p.at)
+        if c == '#' {
+            while !p.done() && p.peek() != '\n' { p.at += 1 }
+        } else if is_space_char(c, true) {
+            p.at += len
+        } else {
+            break
+        }
+    }
+}
+
+priv fn Parser.done(p: Parser) -> bool { p.at >= p.src.len() }
+
+priv fn Parser.peek(p: Parser) -> u8 { if p.at < p.src.len() { p.src[p.at] } else { 0 } }
+
+priv fn Parser.looking_at(p: Parser, text: str) -> bool {
+    std.bytes.starts_with(p.src.view_of()[p.at..], text)
+}
+
+priv fn Parser.take_char(mut p: Parser) -> u32 {
+    let (c, len) = char_at(p.src.view_of(), p.at)
+    p.at += len
+    c
+}
+
+priv fn Parser.note_literal(mut p: Parser, c: u32) {
+    p.has_literal = true
+    if is_scalar(c) && std.text.lower_char(std.text.Char(c)) != c { p.has_upper = true }
+}
+
+/// A step that reads one of `ranges`. Without the `u` flag, a set that holds more than ASCII reads
+/// bytes.
+priv fn Parser.read_one(mut p: Parser, ranges: Vec<(u32, u32)>, bytes: bool) -> Node {
+    p.sets.push(CharSet.of(ranges, bytes))
+    .Set((p.sets.len() - 1).to_u32())
+}
+
+priv fn Parser.folded(p: Parser, move ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let sorted = normalize(move ranges)
+    if p.flags.ignore_case { fold_case(sorted, p.flags.unicode) } else { sorted }
+}
+
+/// Everything the flags let a set hold, but not `ranges`.
+priv fn Parser.negated(p: Parser, ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> { invert(ranges, if p.flags.unicode { LAST_CHAR } else { 255 }) }
+
+priv fn Parser.literal(mut p: Parser, c: u32, is_byte: bool) -> Node {
+    p.note_literal(c)
+    p.read_one(p.folded([(c, c)]), is_byte && c > 127)
+}
+
+priv fn Parser.alternation(mut p: Parser) -> Node fails { BadPattern } {
+    p.depth += 1
+    if p.depth > MAX_NESTING { fail BadPattern { at: p.at, why: "groups are nested too deeply" } }
+    let flags = p.flags
+    let arms: Vec<Node> = [p.sequence()?]
+    while !p.done() && p.peek() == '|' {
+        p.at += 1
+        arms.push(p.sequence()?)
+    }
+    p.flags = flags
+    p.depth -= 1
+    if arms.len() == 1 { .Both(arms) } else { .Either(arms) }
+}
+
+priv fn Parser.sequence(mut p: Parser) -> Node fails { BadPattern } {
+    let items: Vec<Node> = []
+    loop {
+        p.skip_blanks()
+        if p.done() || p.peek() == '|' || p.peek() == ')' { break }
+        let from = p.at
+        let atom = p.atom()?
+        items.push(p.repeats(move atom, from)?)
+    }
+    .Both(items)
+}
+
+/// Wraps `atom`, which began at `from`, in every quantifier that follows it.
+priv fn Parser.repeats(mut p: Parser, move atom: Node, from: u64) -> Node fails { BadPattern } {
+    let node = atom
+    loop {
+        p.skip_blanks()
+        let q = p.peek()
+        let min: u32 = 0
+        let max: Option<u32> = .None
+        if p.done() || !(q == '*' || q == '+' || q == '?' || q == '{') { break }
+        if node is .Empty { fail BadPattern { at: from, why: "nothing to repeat" } }
+        p.at += 1
+        match q {
+            '*' => (),
+            '+' => min = 1,
+            '?' => max = .Some(1),
+            _ => {
+                p.skip_blanks()
+                min = p.number()?
+                max = .Some(min)
+                if p.peek() == ',' {
+                    p.at += 1
+                    p.skip_blanks()
+                    max = if p.peek() == '}' { .None } else { .Some(p.number()?) }
+                }
+                if p.peek() != '}' { fail BadPattern { at: p.at, why: "unclosed repetition count" } }
+                p.at += 1
+            },
+        }
+        if max is .Some(m) && m < min { fail BadPattern { at: from, why: "repetition range is backwards" } }
+        let greedy = !p.flags.lazy
+        if p.peek() == '?' {
+            p.at += 1
+            greedy = p.flags.lazy
+        }
+        // Repeating what emits no code would cost time that `MAX_CODE` does not bound.
+        node = if max == .Some(0) || emits_nothing(node) { .Both([]) } else { .Repeat { item: [node], min, max, greedy } }
+    }
+    node
+}
+
+/// Whether `node` compiles to no instructions.
+priv fn emits_nothing(node: Node) -> bool {
+    match node {
+        .Empty => true,
+        .Both(items) => for i in items { if !emits_nothing(i) { break false } } else { true },
+        .Capture { item, index } => index != 1 && emits_nothing(item[0]),
+        .Set(_) | .At(_) | .Either(_) | .Repeat { .. } => false,
+    }
+}
+
+/// Moves past blanks, whatever the flags.
+priv fn Parser.skip_spaces(mut p: Parser) {
+    while !p.done() {
+        let (c, len) = char_at(p.src.view_of(), p.at)
+        if !is_space_char(c, true) { break }
+        p.at += len
+    }
+}
+
+/// A repetition count, with any blanks around it.
+priv fn Parser.number(mut p: Parser) -> u32 fails { BadPattern } {
+    p.skip_spaces()
+    let from = p.at
+    let n: u32 = 0
+    while p.peek() >= '0' && p.peek() <= '9' {
+        n = n * 10 + (p.peek() - '0').to_u32()
+        if n > MAX_REPEAT { fail BadPattern { at: from, why: "repetition count is too large" } }
+        p.at += 1
+        p.skip_blanks()
+    }
+    if p.at == from { fail BadPattern { at: from, why: "expected a repetition count" } }
+    p.skip_spaces()
+    n
+}
+
+priv fn Parser.atom(mut p: Parser) -> Node fails { BadPattern } {
+    let from = p.at
+    let c = p.take_char()
+    match c {
+        '(' => p.group(from)?,
+        '[' => {
+            let ranges = p.class(from)?
+            p.read_one(ranges, !p.flags.unicode)
+        },
+        '.' => {
+            let skipped: Vec<(u32, u32)> = if p.flags.dot_all { [] } else if p.flags.crlf { [(10, 10), (13, 13)] } else { [(10, 10)] }
+            p.read_one(p.negated(skipped), !p.flags.unicode)
+        },
+        '^' => .At(if p.flags.crlf { .TextStartCrlf } else { .TextStart }),
+        '$' => .At(if p.flags.crlf { .TextEndCrlf } else { .TextEnd }),
+        '\\' => p.escape(from)?,
+        '*' | '+' | '?' => fail BadPattern { at: from, why: "nothing to repeat" },
+        '{' => fail BadPattern { at: from, why: "nothing to repeat" },
+        _ => p.literal(c, false),
+    }
+}
+
+priv fn Parser.group(mut p: Parser, from: u64) -> Node fails { BadPattern } {
+    let index: Option<u32> = .None
+    let flags = p.flags
+    if p.looking_at("?P<") || (p.looking_at("?<") && !p.looking_at("?<=") && !p.looking_at("?<!")) {
+        let src: [u8] = p.src.view_of()
+        let close = std.bytes.find_byte(src, p.at, src.len, '>')
+        if close == src.len { fail BadPattern { at: from, why: "unclosed group name" } }
+        p.at = close + 1
+        p.captures += 1
+        index = .Some(p.captures)
+    } else if p.peek() == '?' {
+        p.at += 1
+        if p.looking_at("=") || p.looking_at("!") || p.looking_at("<") {
+            fail BadPattern { at: from, why: "look-around is not supported" }
+        }
+        let on = true
+        loop {
+            let flag = p.peek()
+            if p.done() { fail BadPattern { at: from, why: "unclosed group" } }
+            p.at += 1
+            match flag {
+                ':' => break,
+                // Flags without a body apply to the rest of the enclosing group.
+                ')' => return .Both([]),
+                '-' => on = false,
+                'i' => p.flags.ignore_case = on,
+                's' => p.flags.dot_all = on,
+                'U' => p.flags.lazy = on,
+                'u' => p.flags.unicode = on,
+                'x' => p.flags.spaced = on,
+                'R' => p.flags.crlf = on,
+                // Lines are searched one by one, so both kinds of anchor are the same.
+                'm' => (),
+                _ => fail BadPattern { at: p.at - 1, why: "unsupported group flag" },
+            }
+        }
+    } else {
+        p.captures += 1
+        index = .Some(p.captures)
+    }
+    let body = p.alternation()?
+    p.flags = flags
+    if p.peek() != ')' { fail BadPattern { at: from, why: "unclosed group" } }
+    p.at += 1
+    match index {
+        .Some(i) => .Capture { item: [body], index: i },
+        .None => body,
+    }
+}
+
+/// The character an escape names, when it names exactly one.
+priv fn Parser.escaped_char(mut p: Parser, from: u64) -> u32 fails { BadPattern } {
+    if p.done() { fail BadPattern { at: from, why: "pattern ends in a backslash" } }
+    let c = p.take_char()
+    match c {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'f' => 12,
+        'v' => 11,
+        'a' => 7,
+        'x' | 'u' | 'U' => {
+            let braced = p.peek() == '{'
+            if braced { p.at += 1 }
+            let want: u64 = if braced { 8 } else if c == 'x' { 2 } else if c == 'u' { 4 } else { 8 }
+            let value: u64 = 0
+            let digits: u64 = 0
+            while digits < want && std.text.is_ascii_hexdigit(p.peek()) {
+                let d = std.text.ascii_lower(p.peek())
+                value = value * 16 + (if d <= '9' { d - '0' } else { d - 'a' + 10 }).to_u64()
+                digits += 1
+                p.at += 1
+            }
+            if braced && p.peek() == '}' { p.at += 1 } else if braced || digits != want {
+                fail BadPattern { at: from, why: "malformed hexadecimal escape" }
+            }
+            if digits == 0 || !is_scalar(value.to_u32()) || value > 0x10_ffff {
+                fail BadPattern { at: from, why: "malformed hexadecimal escape" }
+            }
+            value.to_u32()
+        },
+        _ => {
+            if c >= '1' && c <= '9' { fail BadPattern { at: from, why: "backreferences are not supported" } }
+            if c < 128 && std.text.is_ascii_alnum(c.to_u8()) {
+                fail BadPattern { at: from, why: "unrecognized escape" }
+            }
+            c
+        },
+    }
+}
+
+/// The set a class escape such as `\w` or `\P{Greek}` names; `.None` when none is next. The backslash
+/// is read already.
+priv fn Parser.class_escape(mut p: Parser, from: u64) -> Option<Vec<(u32, u32)>> fails { BadPattern } {
+    let kind = p.peek()
+    let negated = std.text.is_ascii_upper(kind)
+    let found: Vec<(u32, u32)> = match kind {
+        'w' | 's' | 'd' | 'W' | 'S' | 'D' => {
+            p.at += 1
+            perl_class(std.text.ascii_lower(kind), p.flags.unicode)
+        },
+        'p' | 'P' => {
+            p.at += 1
+            if !p.flags.unicode { fail BadPattern { at: from, why: "Unicode properties need the `u` flag" } }
+            if p.done() { fail BadPattern { at: from, why: "unknown Unicode property" } }
+            let name = ""
+            if p.peek() == '{' {
+                let src: [u8] = p.src.view_of()
+                let end = std.bytes.find_byte(src, p.at, src.len, '}')
+                name = std.text.from_utf8_lossy(src[p.at + 1..end])
+                p.at = std.num.min(end + 1, src.len)
+            } else {
+                name.push_scalar(p.take_char())
+            }
+            if name.contains("!=") {
+                negated = !negated
+                name = name.replace("!=", "=")
+            }
+            let plain = std.text.ascii_lower_str(name.replace(":", "=").replace("_", "").replace("-", "").replace(" ", ""))
+            for prefix in ["sc=", "script=", "gc=", "generalcategory="] {
+                if plain.starts_with(prefix) { plain = plain[prefix.len()..].clone() }
+            }
+            let .Some(ranges) = property(plain.replace("scriptextensions=", "scx=")) else {
+                fail BadPattern { at: from, why: "unknown Unicode property" }
+            }
+            ranges
+        },
+        _ => return .None,
+    }
+    let all = p.folded(found)
+    .Some(if negated { p.negated(all) } else { all })
+}
+
+/// The edge `\b`, `\B` or a relative names; `.None` when none is next.
+priv fn Parser.edge_escape(mut p: Parser, from: u64) -> Option<Edge> fails { BadPattern } {
+    let unicode = p.flags.unicode
+    let c = p.peek()
+    if !(c == 'b' || c == 'B' || c == 'A' || c == 'z' || c == '<' || c == '>') { return .None }
+    p.at += 1
+    .Some(match c {
+        'A' => .TextStart,
+        'z' => .TextEnd,
+        '<' => .WordStart(unicode),
+        '>' => .WordEnd(unicode),
+        'B' => .NotWord(unicode),
+        _ => {
+            let names: [(str, Edge); 4] = [
+                ("{start}", .WordStart(unicode)), ("{end}", .WordEnd(unicode)),
+                ("{start-half}", .NoWordBefore(unicode)), ("{end-half}", .NoWordAfter(unicode)),
+            ]
+            for n in names {
+                if p.looking_at(n.0) {
+                    p.at += n.0.len()
+                    return .Some(n.1)
+                }
+            }
+            if p.peek() == '{' && p.at + 1 < p.src.len() && std.text.is_ascii_alpha(p.src[p.at + 1]) {
+                fail BadPattern { at: from, why: "unknown word boundary" }
+            }
+            .Word(unicode)
+        },
+    })
+}
+
+priv fn Parser.escape(mut p: Parser, from: u64) -> Node fails { BadPattern } {
+    if p.edge_escape(from)? is .Some(edge) { return .At(edge) }
+    if p.class_escape(from)? is .Some(ranges) { return p.read_one(ranges, !p.flags.unicode) }
+    let is_hex = p.peek() == 'x'
+    let c = p.escaped_char(from)?
+    // Without the `u` flag, `\xff` is that byte rather than that character.
+    p.literal(c, is_hex && !p.flags.unicode && c < 256)
+}
+
+/// The ranges of a `[:name:]` class.
+priv fn posix_ranges(name: str) -> Option<Vec<(u32, u32)>> {
+    match name {
+        "alpha" => .Some([(65, 90), (97, 122)]),
+        "digit" => .Some([(48, 57)]),
+        "alnum" => .Some([(48, 57), (65, 90), (97, 122)]),
+        "upper" => .Some([(65, 90)]),
+        "lower" => .Some([(97, 122)]),
+        "space" => .Some([(9, 13), (32, 32)]),
+        "blank" => .Some([(9, 9), (32, 32)]),
+        "punct" => .Some([(33, 47), (58, 64), (91, 96), (123, 126)]),
+        "word" => .Some([(48, 57), (65, 90), (95, 95), (97, 122)]),
+        "xdigit" => .Some([(48, 57), (65, 70), (97, 102)]),
+        "cntrl" => .Some([(0, 31), (127, 127)]),
+        "print" => .Some([(32, 126)]),
+        "graph" => .Some([(33, 126)]),
+        "ascii" => .Some([(0, 127)]),
+        _ => .None,
+    }
+}
+
+/// One bracketed class, its `[` already read.
+priv fn Parser.class(mut p: Parser, from: u64) -> Vec<(u32, u32)> fails { BadPattern } {
+    p.depth += 1
+    if p.depth > MAX_NESTING { fail BadPattern { at: from, why: "classes are nested too deeply" } }
+    p.skip_blanks()
+    let negated = p.peek() == '^'
+    if negated { p.at += 1 }
+    p.skip_blanks()
+    let items: Vec<(u32, u32)> = []
+    // A `-` or `]` that comes first stands for itself.
+    while p.peek() == '-' {
+        p.note_literal('-')
+        items.push((45, 45))
+        p.at += 1
+        p.skip_blanks()
+    }
+    if items.is_empty() && p.peek() == ']' {
+        p.note_literal(']')
+        items.push((93, 93))
+        p.at += 1
+    }
+    let result: Vec<(u32, u32)> = []
+    let pending: u8 = '|'
+    loop {
+        p.skip_blanks()
+        if p.done() { fail BadPattern { at: from, why: "unclosed character class" } }
+        let is_end = p.peek() == ']'
+        if is_end || p.looking_at("&&") || p.looking_at("--") || p.looking_at("~~") {
+            let right = p.folded(std.mem.take(mut items))
+            result = match pending {
+                '&' => intersection(result, right),
+                '-' => intersection(result, invert(right, LAST_CHAR)),
+                '~' => intersection(union(result, right), invert(intersection(result, right), LAST_CHAR)),
+                _ => right,
+            }
+            pending = p.peek()
+            p.at += if is_end { 1 } else { 2 }
+            if is_end { break }
+            continue
+        }
+        items.append_move(p.class_item(from)?)
+    }
+    p.depth -= 1
+    if negated { p.negated(result) } else { result }
+}
+
+/// The next character, range, escape or class inside a class.
+priv fn Parser.class_item(mut p: Parser, from: u64) -> Vec<(u32, u32)> fails { BadPattern } {
+    if p.looking_at("[:") {
+        let src: [u8] = p.src.view_of()
+        let end = std.bytes.find(src, p.at + 2, src.len, ":]")
+        if end < src.len {
+            let name = std.bytes.to_str(src[p.at + 2..end]) ?? ""
+            let plain = if name.starts_with("^") { name[1..].clone() } else { name.clone() }
+            if posix_ranges(plain) is .Some(ranges) {
+                p.at = end + 2
+                let all = p.folded(ranges)
+                return if name.starts_with("^") { p.negated(all) } else { all }
+            }
+        }
+    }
+    if p.peek() == '[' {
+        p.at += 1
+        return p.class(p.at - 1)?
+    }
+    let at = p.at
+    let c = p.take_char()
+    if c == '\\' {
+        if p.class_escape(at)? is .Some(ranges) {
+            p.skip_blanks()
+            if p.starts_range() { fail BadPattern { at, why: "a class cannot begin a range" } }
+            return ranges
+        }
+        c = p.class_char(at)?
+    }
+    p.note_literal(c)
+    p.skip_blanks()
+    let hi = c
+    if p.starts_range() {
+        p.at += 1
+        p.skip_blanks()
+        if p.done() { fail BadPattern { at: from, why: "unclosed character class" } }
+        hi = p.take_char()
+        if hi == '\\' { hi = p.class_char(at)? }
+        p.note_literal(hi)
+        if hi < c { fail BadPattern { at, why: "class range is backwards" } }
+    }
+    if !p.flags.unicode && (hi > 255 || !std.bytes.is_ascii(p.src.view_of()[at..p.at])) {
+        fail BadPattern { at, why: "without the `u` flag, a class holds bytes" }
+    }
+    [(c, hi)]
+}
+
+/// Whether a `-` that makes a range is next.
+priv fn Parser.starts_range(p: Parser) -> bool { p.peek() == '-' && !p.looking_at("--") && !p.looking_at("-]") }
+
+/// `escaped_char` where an edge makes no sense.
+priv fn Parser.class_char(mut p: Parser, from: u64) -> u32 fails { BadPattern } {
+    if p.peek() == '<' || p.peek() == '>' { fail BadPattern { at: from, why: "a word boundary cannot be in a class" } }
+    p.escaped_char(from)?
+}
+
+priv fn emit(mut code: Vec<Inst>, i: Inst) -> u64 fails { BadPattern } {
+    if code.len() >= MAX_CODE { fail BadPattern { at: 0, why: "pattern is too large" } }
+    code.push(i)
+    code.len() - 1
+}
+
+priv fn here(code: Vec<Inst>) -> u32 { code.len().to_u32() }
+
+priv fn compile_node(node: Node, mut code: Vec<Inst>) fails { BadPattern } {
+    match node {
+        .Empty => (),
+        .Set(set) => { let _ = emit(mut code, .Set(set))? },
+        .At(edge) => { let _ = emit(mut code, .At(edge))? },
+        .Both(items) => for item in items { compile_node(item, mut code)? },
+        .Either(items) => {
+            let exits: Vec<u64> = []
+            for i in 0..items.len() {
+                if i + 1 == items.len() {
+                    compile_node(items[i], mut code)?
+                } else {
+                    let split = emit(mut code, .Jump(0))?
+                    compile_node(items[i], mut code)?
+                    exits.push(emit(mut code, .Jump(0))?)
+                    code[split] = .Split { first: split.to_u32() + 1, second: here(code) }
+                }
+            }
+            let end = here(code)
+            for e in exits { code[e] = .Jump(end) }
+        },
+        .Repeat { item, min, max, greedy } => {
+            if max is .Some(m) {
+                for _ in 0..min { compile_node(item[0], mut code)? }
+                let splits: Vec<u64> = []
+                for _ in min..m {
+                    splits.push(emit(mut code, .Jump(0))?)
+                    compile_node(item[0], mut code)?
+                }
+                let end = here(code)
+                for s in splits { code[s] = split_to(s.to_u32() + 1, end, greedy) }
+            } else if min == 0 && !can_be_empty(item[0]) {
+                let split = emit(mut code, .Jump(0))?
+                compile_node(item[0], mut code)?
+                let _ = emit(mut code, .Jump(split.to_u32()))?
+                code[split] = split_to(split.to_u32() + 1, here(code), greedy)
+            } else {
+                // When `x` can match nothing, `x*` is `(x+)?`: testing after each round, not
+                // before, is what gives its alternatives the right preference.
+                for _ in 1..std.num.max(min, 1) { compile_node(item[0], mut code)? }
+                let skip: Option<u64> = if min == 0 { .Some(emit(mut code, .Jump(0))?) } else { .None }
+                let body = here(code)
+                compile_node(item[0], mut code)?
+                let again = emit(mut code, .Jump(0))?
+                let end = here(code)
+                code[again] = split_to(body, end, greedy)
+                if skip is .Some(at) { code[at] = split_to(body, end, greedy) }
+            }
+        },
+        .Capture { item, index } => {
+            // Only the first group is ever read back, so only it is tracked.
+            if index == 1 { let _ = emit(mut code, .Save(0))? }
+            compile_node(item[0], mut code)?
+            if index == 1 { let _ = emit(mut code, .Save(1))? }
+        },
+    }
+}
+
+/// Whether `node` can match without reading a character.
+priv fn can_be_empty(node: Node) -> bool {
+    match node {
+        .Empty | .At(_) => true,
+        .Set(_) => false,
+        .Both(items) => for i in items { if !can_be_empty(i) { break false } } else { true },
+        .Either(items) => for i in items { if can_be_empty(i) { break true } } else { false },
+        .Repeat { item, min, .. } => min == 0 || can_be_empty(item[0]),
+        .Capture { item, .. } => can_be_empty(item[0]),
+    }
+}
+
+priv fn split_to(body: u32, end: u32, greedy: bool) -> Inst {
+    if greedy { .Split { first: body, second: end } } else { .Split { first: end, second: body } }
+}
+
+/// Whether every match of `node` must begin at the start of the text.
+priv fn starts_anchored(node: Node) -> bool {
+    match node {
+        .At(edge) => edge is .TextStart,
+        .Both(items) => items.len() > 0 && starts_anchored(items[0]),
+        .Either(items) => for i in items { if !starts_anchored(i) { break false } } else { true },
+        .Capture { item, .. } => starts_anchored(item[0]),
+        .Repeat { item, min, .. } => min > 0 && starts_anchored(item[0]),
+        .Empty | .Set(_) => false,
+    }
+}
+
+/// Fills in which bytes a match can begin with, by following every path that reads nothing.
+priv fn Regex.find_first_bytes(mut r: Regex) {
+    let seen: Vec<bool> = std.Vec.filled(r.code.len(), false)
+    let todo: Vec<u32> = [0]
+    while (try todo.pop()).ok() is .Some(pc) {
+        let i = pc.to_u64()
+        if seen[i] { continue }
+        seen[i] = true
+        match r.code[i] {
+            .Set(set) => {
+                r.first_low |= r.sets[set.to_u64()].low
+                r.first_high |= r.sets[set.to_u64()].high
+            },
+            .Split { first, second } => {
+                todo.push(first)
+                todo.push(second)
+            },
+            .Jump(to) => todo.push(to),
+            .At(_) | .Save(_) => todo.push(pc + 1),
+            .Match => r.first_any = true,
+        }
+    }
+}
+
+pub fn Regex.compile(pattern: str, options: RegexOptions) -> Regex fails { BadPattern } {
+    let p = Parser.new(pattern, options)
+    let root = p.alternation()?
+    if !p.done() { fail BadPattern { at: p.at, why: "unmatched `)`" } }
+    let code: Vec<Inst> = []
+    compile_node(root, mut code)?
+    let _ = emit(mut code, .Match)?
+    let r = Regex {
+        code, sets: std.mem.take(mut p.sets),
+        anchored: starts_anchored(root), first_low: 0, first_high: 0, first_any: false,
+    }
+    r.find_first_bytes()
+    r
+}
+
+/// Compiles `pattern` case-insensitively unless it spells out an uppercase letter.
+pub fn Regex.compile_smart_case(pattern: str) -> Regex fails { BadPattern } {
+    let p = Parser.new(pattern, RegexOptions {})
+    let _ = p.alternation()?
+    Regex.compile(pattern, RegexOptions { ignore_case: p.has_literal && !p.has_upper })?
+}
+
+priv fn Regex.holds(r: Regex, edge: Edge, text: [u8], at: u64) -> bool {
+    match edge {
+        .TextStart => at == 0,
+        .TextEnd => at == text.len,
+        .TextStartCrlf => at == 0 || (at < text.len && text[at - 1] == '\r'),
+        .TextEndCrlf => at == text.len || text[at] == '\r',
+        .Word(unicode) => (word_before(text, at, unicode) ?? false) != (word_after(text, at, unicode) ?? false),
+        .WordStart(unicode) => !(word_before(text, at, unicode) ?? false) && (word_after(text, at, unicode) ?? false),
+        .WordEnd(unicode) => (word_before(text, at, unicode) ?? false) && !(word_after(text, at, unicode) ?? false),
+        // An edge that is the absence of a word is not found beside a broken character.
+        .NotWord(unicode) => {
+            let before = word_before(text, at, unicode) ?? return false
+            before == (word_after(text, at, unicode) ?? return false)
+        },
+        .NoWordBefore(unicode) => word_before(text, at, unicode) == .Some(false),
+        .NoWordAfter(unicode) => word_after(text, at, unicode) == .Some(false),
+    }
+}
+
+/// Whether the character that ends at `at` belongs to a word; `.None` when it is ill-formed.
+priv fn word_before(text: [u8], at: u64, unicode: bool) -> Option<bool> {
+    if at == 0 { return .Some(false) }
+    if !unicode { return .Some(is_name_byte(text[at - 1])) }
+    let c = char_before(text, at)
+    if c == NO_CHAR { .None } else { .Some(is_word_char(c, true)) }
+}
+
+/// `word_before` for the character that begins at `at`.
+priv fn word_after(text: [u8], at: u64, unicode: bool) -> Option<bool> {
+    if at >= text.len { return .Some(false) }
+    if !unicode { return .Some(is_name_byte(text[at])) }
+    let c = char_at(text, at).0
+    if c == NO_CHAR { .None } else { .Some(is_word_char(c, true)) }
+}
+
+/// Queues `t` and everything reachable from it without reading a character, in priority order.
+priv fn Regex.follow(
+    r: Regex, t: Thread, text: [u8], at: u64,
+    mut list: Vec<Thread>, mut stack: Vec<Thread>, mut seen: Vec<u32>, step: u32,
+) {
+    stack.push(t)
+    while (try stack.pop()).ok() is .Some(top) {
+        let i = top.pc.to_u64()
+        if seen[i] == step { continue }
+        seen[i] = step
+        match r.code[i] {
+            .Jump(to) => stack.push(Thread { pc: to, ..top }),
+            .Split { first, second } => {
+                stack.push(Thread { pc: second, ..top })
+                stack.push(Thread { pc: first, ..top })
+            },
+            .Save(slot) => stack.push(if slot == 0 {
+                Thread { pc: top.pc + 1, group_start: at.to_u32(), ..top }
+            } else {
+                Thread { pc: top.pc + 1, group_end: at.to_u32(), ..top }
+            }),
+            .At(edge) => if r.holds(edge, text, at) { stack.push(Thread { pc: top.pc + 1, ..top }) },
+            .Set(_) | .Match => list.push(top),
+        }
+    }
+}
+
+@inline
+priv fn Regex.can_start(r: Regex, b: u8) -> bool {
+    if b >= 128 || r.first_any { return true }
+    let word = if b < 64 { r.first_low } else { r.first_high }
+    ((word >> (b & 63)) & 1) == 1
+}
+
+/// The leftmost match of `r` in `text` at or after `from`, preferring earlier alternatives.
+pub fn Regex.find_from(r: Regex, text: [u8], from: u64, mut scratch: RegexScratch) -> Option<Found> {
+    if text.len >= UNSET.to_u64() { return .None }
+    scratch.now.clear()
+    scratch.next.clear()
+    if scratch.seen.len() < r.code.len() || scratch.step > 0xf000_0000 {
+        scratch.seen = std.Vec.filled(r.code.len(), 0)
+        scratch.step = 0
+    }
+    let best: Option<Found> = .None
+    let at = from
+    loop {
+        if scratch.now.is_empty() {
+            if best is .Some(_) { break }
+            if r.anchored && at > 0 { break }
+            while at < text.len && !r.can_start(text[at]) { at += 1 }
+            if at == text.len && !r.first_any && at > 0 { break }
+        }
+        if best is .None && (!r.anchored || at == 0) {
+            // A thread that starts here ranks below every thread that started earlier.
+            if scratch.now.is_empty() { scratch.step += 1 }
+            let start = Thread { pc: 0, rest: 0, start: at.to_u32(), group_start: UNSET, group_end: UNSET }
+            r.follow(start, text, at, mut scratch.now, mut scratch.stack, mut scratch.seen, scratch.step)
+        }
+        if scratch.now.is_empty() && at >= text.len { break }
+        let (c, len) = if at < text.len { char_at(text, at) } else { (NO_CHAR, 1u64) }
+        scratch.step += 1
+        for i in 0..scratch.now.len() {
+            let t = scratch.now[i]
+            if t.rest > 0 {
+                if t.rest == 1 {
+                    let woken = Thread { rest: 0, ..t }
+                    r.follow(woken, text, at + 1, mut scratch.next, mut scratch.stack, mut scratch.seen, scratch.step)
+                } else {
+                    scratch.next.push(Thread { rest: t.rest - 1, ..t })
+                }
+                continue
+            }
+            match r.code[t.pc.to_u64()] {
+                .Set(set) => {
+                    let wanted = r.sets[set.to_u64()]
+                    if at < text.len && wanted.has(if wanted.bytes { text[at].to_u32() } else { c }) {
+                        let moved = Thread { pc: t.pc + 1, ..t }
+                        if wanted.bytes || len == 1 {
+                            r.follow(moved, text, at + 1, mut scratch.next, mut scratch.stack, mut scratch.seen, scratch.step)
+                        } else {
+                            scratch.next.push(Thread { rest: len.to_u32() - 1, ..moved })
+                        }
+                    }
+                },
+                .Match => {
+                    let group: Option<(u64, u64)> = if t.group_end == UNSET || t.group_start == UNSET { .None } else {
+                        .Some((t.group_start.to_u64(), t.group_end.to_u64()))
+                    }
+                    best = .Some(Found { start: t.start.to_u64(), end: at, group })
+                    // Threads after this one rank lower.
+                    break
+                },
+                _ => (),
+            }
+        }
+        std.mem.swap(mut scratch.now, mut scratch.next)
+        scratch.next.clear()
+        if at >= text.len { break }
+        at += 1
+    }
+    best
+}
+
+/// The match after `previous`, or the first one. An empty match right where the previous one ended
+/// does not count.
+pub fn Regex.next_match(r: Regex, text: [u8], previous: Option<Found>, mut scratch: RegexScratch) -> Option<Found> {
+    let .Some(p) = previous else { return r.find_from(text, 0, mut scratch) }
+    let from = p.end
+    if p.start < p.end {
+        let m = r.find_from(text, from, mut scratch)?
+        if m.end > p.end { return .Some(m) }
+    }
+    if from >= text.len { return .None }
+    r.find_from(text, from + 1, mut scratch)
+}

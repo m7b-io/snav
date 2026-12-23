@@ -1,0 +1,9 @@
+#!/bin/sh
+# The C compiler driver Blood links with (BLOOD_CC, set in mise.toml).
+#
+# The Clang that mise installs on Linux brings its own glibc, which lld cannot link against: this
+# points it at the system's instead. macOS links with Apple's own.
+case "$(uname -s)" in
+  Darwin) exec /usr/bin/clang "$@" ;;
+  *) exec clang --no-default-config --gcc-toolchain=/usr "$@" ;;
+esac

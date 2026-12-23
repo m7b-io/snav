@@ -1,0 +1,461 @@
+/// Syntax colouring, one line at a time: a small lexer driven by a table of each language's
+/// comments, quotes and words. It names tokens from their neighbours, without parsing.
+namespace snav
+
+/// What a byte of source is, for choosing its colour.
+@derive(Copy, Eq, Show)
+pub enum Paint {
+    Plain,
+    Keyword,
+    Type,
+    Function,
+    Text,
+    Number,
+    Comment,
+    Operator,
+}
+
+priv struct Quote {
+    open: str,
+    close: str,
+    /// Whether a backslash keeps the next character from closing it.
+    escapes: bool = true,
+    multiline: bool = false,
+}
+
+priv struct Syntax {
+    line_comments: Vec<str> = [],
+    block_comment: Option<(str, str)> = .None,
+    nested_comments: bool = false,
+    /// Longer openers come first.
+    quotes: Vec<Quote> = [],
+    /// Space-separated, with a space at both ends.
+    keywords: str = " ",
+    types: str = " ",
+    /// Whether `a.b` paints both names like a call.
+    paints_members: bool = false,
+    /// Bytes besides letters, digits and `_` that belong to a name.
+    name_bytes: str = "",
+}
+
+/// What one line leaves open for the next.
+@derive(Copy)
+pub enum Carry {
+    Nothing,
+    Comment { depth: u32 },
+    /// Inside `Syntax.quotes[quote]`.
+    Quoted { quote: u32 },
+}
+
+priv const DOUBLE: Quote = Quote { open: "\"", close: "\"" }
+priv const SINGLE: Quote = Quote { open: "'", close: "'" }
+priv const BACKTICK: Quote = Quote { open: "`", close: "`", multiline: true }
+priv const TRIPLE_DOUBLE: Quote = Quote { open: "\"\"\"", close: "\"\"\"", multiline: true }
+priv const TRIPLE_SINGLE: Quote = Quote { open: "'''", close: "'''", multiline: true }
+
+priv const CONSTANTS: str = " true false null nil none None True False undefined NULL nullptr "
+/// The word after one of these names a type.
+priv const TYPE_INTRODUCERS: str = " class struct interface enum trait type typealias protocol record extension impl object union actor extends implements new "
+priv const FUNCTION_INTRODUCERS: str = " func function def fn fun "
+
+priv const JS_KEYWORDS: str = " as async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while with yield "
+priv const TS_KEYWORDS: str = " abstract as asserts async await break case catch class const continue debugger declare default delete do else enum export extends finally for from function get if implements import in infer instanceof interface is keyof let namespace new of override private protected public readonly return satisfies set static super switch this throw try type typeof var while with yield "
+priv const TS_TYPES: str = " any bigint boolean never number object string symbol unknown void "
+priv const C_KEYWORDS: str = " auto break case const continue default do else enum extern for goto if inline register restrict return sizeof static struct switch typedef union volatile while "
+priv const C_TYPES: str = " bool char double float int int8_t int16_t int32_t int64_t intptr_t long ptrdiff_t short signed size_t ssize_t uint8_t uint16_t uint32_t uint64_t uintptr_t unsigned void wchar_t "
+
+priv fn c_family(keywords: str, types: str) -> Syntax {
+    Syntax {
+        line_comments: ["//"], block_comment: .Some(("/*", "*/")), quotes: [DOUBLE, SINGLE],
+        keywords: keywords.clone(), types: types.clone(),
+    }
+}
+
+priv fn Syntax.of(lang: Lang) -> Syntax {
+    match lang {
+        .Plain => Syntax {},
+        .Go => Syntax {
+            quotes: [Quote { open: "`", close: "`", escapes: false, multiline: true }, DOUBLE, SINGLE], paints_members: true,
+            ..c_family(
+                " break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var ",
+                " any bool byte comparable complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr ",
+            )
+        },
+        .Rust => Syntax {
+            nested_comments: true, paints_members: true,
+            quotes: [
+                Quote { open: "r##\"", close: "\"##", escapes: false, multiline: true },
+                Quote { open: "r#\"", close: "\"#", escapes: false, multiline: true },
+                Quote { open: "r\"", close: "\"", escapes: false, multiline: true },
+                Quote { open: "\"", close: "\"", multiline: true },
+            ],
+            ..c_family(
+                " as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self static struct super trait type union unsafe use where while yield ",
+                " bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize Self ",
+            )
+        },
+        .Zig => Syntax {
+            block_comment: .None, paints_members: true, quotes: [Quote { open: "\\\\", close: "\n", escapes: false }, DOUBLE, SINGLE],
+            ..c_family(
+                " align allowzero and anyframe asm async await break callconv catch comptime const continue defer else enum errdefer error export extern fn for if inline linksection noalias noinline nosuspend opaque or orelse packed pub resume return struct suspend switch test threadlocal try union unreachable usingnamespace var volatile while ",
+                " anyerror anyopaque anytype bool comptime_float comptime_int f16 f32 f64 f80 f128 i8 i16 i32 i64 i128 isize noreturn type u1 u2 u3 u4 u5 u6 u7 u8 u16 u32 u64 u128 usize void ",
+            )
+        },
+        .CSharp => Syntax {
+            paints_members: true,
+            quotes: [TRIPLE_DOUBLE, Quote { open: "@\"", close: "\"", escapes: false, multiline: true }, Quote { open: "$\"", close: "\"" }, DOUBLE, SINGLE],
+            ..c_family(
+                " abstract as async await base break case catch checked class const continue default delegate do else enum event explicit extern finally fixed for foreach get goto if implicit in init interface internal is lock namespace new operator out override params partial private protected public readonly record ref return sealed set sizeof stackalloc static struct switch this throw try typeof unchecked unsafe using value virtual volatile when where while with yield ",
+                " bool byte char decimal double dynamic float int long nint nuint object sbyte short string uint ulong ushort var void ",
+            )
+        },
+        .Java => Syntax {
+            quotes: [TRIPLE_DOUBLE, DOUBLE, SINGLE], paints_members: true,
+            ..c_family(
+                " abstract assert break case catch class continue default do else enum exports extends final finally for if implements import instanceof interface module native new package permits private protected public record requires return sealed static strictfp super switch synchronized this throw throws transient try volatile while yield ",
+                " boolean byte char double float int long short var void ",
+            )
+        },
+        .Kotlin => Syntax {
+            quotes: [TRIPLE_DOUBLE, DOUBLE, SINGLE], nested_comments: true, paints_members: true,
+            ..c_family(
+                " abstract annotation as break by catch class companion const constructor continue crossinline data do else enum expect external final finally for fun if import in infix init inline inner interface internal is lateinit noinline object open operator out override package private protected public reified return sealed super suspend tailrec this throw try typealias val var vararg when where while ",
+                " Any Boolean Byte Char Double Float Int Long Nothing Short String Unit ",
+            )
+        },
+        .Php => Syntax {
+            line_comments: ["//", "#"], name_bytes: "$",
+            quotes: [Quote { open: "\"", close: "\"", multiline: true }, Quote { open: "'", close: "'", multiline: true }],
+            ..c_family(
+                " abstract and array as break callable case catch class clone const continue declare default do echo else elseif empty enddeclare endfor endforeach endif endswitch endwhile enum extends final finally fn for foreach function global goto if implements include include_once instanceof insteadof interface isset list match namespace new or print private protected public readonly require require_once return static switch throw trait try unset use var while xor yield ",
+                " bool float int iterable mixed never object string void self parent ",
+            )
+        },
+        .Ruby => Syntax {
+            line_comments: ["#"], block_comment: .Some(("=begin", "=end")), name_bytes: "@?!",
+            quotes: [Quote { open: "\"", close: "\"", multiline: true }, Quote { open: "'", close: "'", multiline: true }, BACKTICK],
+            keywords: " alias and begin break case class def defined? do else elsif end ensure extend for if in include loop module next not or private protected public raise redo require require_relative rescue retry return self super then undef unless until when while yield attr_accessor attr_reader attr_writer ",
+        },
+        .Python => Syntax {
+            line_comments: ["#"], quotes: [TRIPLE_DOUBLE, TRIPLE_SINGLE, DOUBLE, SINGLE],
+            keywords: " and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return self try while with yield ",
+            types: " bool bytes dict float frozenset int list object set str tuple ",
+        },
+        .JavaScript => Syntax { quotes: [BACKTICK, DOUBLE, SINGLE], paints_members: true, name_bytes: "$", ..c_family(JS_KEYWORDS, " ") },
+        .TypeScript | .Tsx => Syntax { quotes: [BACKTICK, DOUBLE, SINGLE], paints_members: true, name_bytes: "$", ..c_family(TS_KEYWORDS, TS_TYPES) },
+        .Swift => Syntax {
+            quotes: [TRIPLE_DOUBLE, DOUBLE], nested_comments: true,
+            ..c_family(
+                " actor any as associatedtype async await break case catch class continue convenience default defer deinit do dynamic else enum extension fallthrough fileprivate final for func get guard if import in indirect infix init inout internal is isolated lazy let mutating nonisolated nonmutating open operator optional override postfix precedencegroup prefix private protocol public repeat required rethrows return self set some static struct subscript super switch throw throws try typealias unowned var weak where while willSet didSet ",
+                " Any Bool Character Double Float Int Int8 Int16 Int32 Int64 Never Self String UInt UInt8 UInt16 UInt32 UInt64 Void ",
+            )
+        },
+        .Yaml => Syntax { line_comments: ["#"], quotes: [DOUBLE, SINGLE], name_bytes: "-./" },
+        .Toml => Syntax { line_comments: ["#"], quotes: [TRIPLE_DOUBLE, TRIPLE_SINGLE, DOUBLE, SINGLE], name_bytes: "-" },
+        .Json => Syntax { line_comments: ["//"], block_comment: .Some(("/*", "*/")), quotes: [DOUBLE, SINGLE] },
+        .Bash => Syntax {
+            line_comments: ["#"], name_bytes: "-",
+            quotes: [Quote { open: "\"", close: "\"", multiline: true }, Quote { open: "'", close: "'", escapes: false, multiline: true }],
+            keywords: " case declare do done elif else esac exit export fi for function if in local readonly return select set shift source then trap typeset unset until while ",
+        },
+        .C => c_family(C_KEYWORDS, C_TYPES),
+        .Cpp => c_family(
+            " alignas alignof auto break case catch class co_await co_return co_yield concept const consteval constexpr constinit const_cast continue decltype default delete do dynamic_cast else enum explicit export extern final for friend goto if inline mutable namespace new noexcept operator override private protected public register reinterpret_cast requires return sizeof static static_assert static_cast struct switch template this thread_local throw try typedef typeid typename union using virtual volatile while ",
+            " bool char char8_t char16_t char32_t double float int int8_t int16_t int32_t int64_t intptr_t long ptrdiff_t short signed size_t ssize_t uint8_t uint16_t uint32_t uint64_t uintptr_t unsigned void wchar_t ",
+        ),
+    }
+}
+
+/// Whether the space-separated `list` holds `word`.
+priv fn has_word(list: str, word: [u8]) -> bool {
+    let all: [u8] = list
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find(all, from, all.len, word)
+        if at == all.len { return false }
+        if all[at - 1] == ' ' && all[at + word.len] == ' ' { return true }
+        from = at + 1
+    }
+}
+
+/// Colours lines of one language, in order, remembering what each leaves open.
+pub struct Painter {
+    priv lang: Lang,
+    priv syntax: Syntax,
+    priv carry: Carry,
+}
+
+pub fn Painter.new(lang: Lang) -> Painter { Painter { lang, syntax: Syntax.of(lang), carry: .Nothing } }
+
+priv fn fill(mut out: Vec<Paint>, to: u64, paint: Paint) {
+    for _ in out.len()..std.num.max(out.len(), to) { out.push(paint) }
+}
+
+priv fn Painter.is_name(p: Painter, b: u8) -> bool {
+    if is_name_byte(b) || b >= 0x80 { return true }
+    let extra: [u8] = p.syntax.name_bytes
+    extra.len > 0 && std.bytes.find_byte(extra, 0, extra.len, b) < extra.len
+}
+
+/// Reads on inside a comment opened at `depth` from `at`; returns where it ends in this line.
+priv fn Painter.comment_end(mut p: Painter, line: [u8], from: u64, depth: u32) -> u64 {
+    let .Some(marks) = p.syntax.block_comment else { return line.len }
+    let at = from
+    let open = depth
+    while at < line.len {
+        if std.bytes.starts_with(line[at..], marks.1) {
+            at += marks.1.len()
+            open -= 1
+            if open == 0 {
+                p.carry = .Nothing
+                return at
+            }
+        } else if p.syntax.nested_comments && std.bytes.starts_with(line[at..], marks.0) {
+            at += marks.0.len()
+            open += 1
+        } else {
+            at += 1
+        }
+    }
+    p.carry = .Comment(open)
+    line.len
+}
+
+/// Reads on inside `quotes[quote]` from `at`; returns where it ends in this line.
+priv fn Painter.quote_end(mut p: Painter, line: [u8], from: u64, quote: u64) -> u64 {
+    let q = p.syntax.quotes[quote]
+    let at = from
+    while at < line.len {
+        if q.escapes && line[at] == '\\' {
+            at += 2
+        } else if std.bytes.starts_with(line[at..], q.close) {
+            p.carry = .Nothing
+            return at + q.close.len()
+        } else {
+            at += 1
+        }
+    }
+    p.carry = if q.multiline { .Quoted(quote.to_u32()) } else { .Nothing }
+    line.len
+}
+
+/// The last byte before `at` that is not blank, or 0.
+priv fn byte_before(line: [u8], at: u64) -> u8 {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if !is_blank(line[i]) { return line[i] }
+    }
+    0
+}
+
+priv fn byte_after(line: [u8], at: u64) -> u8 {
+    let i = skip_blank(line, at)
+    if i < line.len { line[i] } else { 0 }
+}
+
+/// The end of a number at `at`.
+priv fn number_end(line: [u8], at: u64) -> u64 {
+    let i = at
+    while i < line.len {
+        let b = line[i]
+        let dot = b == '.' && i + 1 < line.len && std.text.is_ascii_digit(line[i + 1])
+        let sign = (b == '-' || b == '+') && i > at && (line[i - 1] == 'e' || line[i - 1] == 'E') && line[at] != '0'
+        if !(is_name_byte(b) || dot || sign) { break }
+        i += 1
+    }
+    i
+}
+
+/// The end of a `/regex/` at `at`, when that is what the slash begins.
+priv fn regex_end(line: [u8], at: u64) -> Option<u64> {
+    let before = byte_before(line, at)
+    if before != 0 && std.bytes.find_byte("(,=:[!&|?{};+", 0, 13, before) == 13 { return .None }
+    let i = at + 1
+    let in_class = false
+    while i < line.len {
+        match line[i] {
+            '\\' => i += 1,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '/' => if !in_class {
+                i += 1
+                while i < line.len && std.text.is_ascii_alpha(line[i]) { i += 1 }
+                return .Some(i)
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The end of a character literal at `at`, telling Rust's `'a'` from the lifetime `'a`.
+priv fn char_literal_end(line: [u8], at: u64) -> Option<u64> {
+    if at + 2 >= line.len { return .None }
+    if line[at + 1] == '\\' {
+        let close = std.bytes.find_byte(line, at + 3, std.num.max(at + 3, line.len), '\'')
+        return if close < line.len { .Some(close + 1) } else { .None }
+    }
+    let close = at + 1 + char_at(line, at + 1).1
+    if close < line.len && line[close] == '\'' { .Some(close + 1) } else { .None }
+}
+
+priv fn is_all_caps(word: [u8]) -> bool {
+    let letters: u64 = 0
+    for b in word {
+        if std.text.is_ascii_upper(b) { letters += 1 } else if !(std.text.is_ascii_digit(b) || b == '_') { return false }
+    }
+    letters >= 2
+}
+
+/// What the name `line[from..to]` is, given the word before it.
+priv fn Painter.name(p: Painter, line: [u8], from: u64, to: u64, previous: [u8]) -> Paint {
+    let word = line[from..to]
+    let next = byte_after(line, to)
+    let is_call = next == '(' || (p.lang is .Rust && next == '!' && to + 1 < line.len && line[to + 1] != '=')
+    let before = if from > 0 { line[from - 1] } else { 0 }
+    let is_member = before == '.' && !(from > 1 && line[from - 2] == '.')
+    if !is_member {
+        if has_word(CONSTANTS, word) { return .Number }
+        if has_word(p.syntax.keywords, word) { return .Keyword }
+        if has_word(p.syntax.types, word) { return .Type }
+        if previous.len > 0 && has_word(FUNCTION_INTRODUCERS, previous) { return .Function }
+        if previous.len > 0 && has_word(TYPE_INTRODUCERS, previous) { return .Type }
+    }
+    if is_call { return .Function }
+    if is_member && std.text.is_ascii_upper(word[0]) && !is_all_caps(word) { return .Type }
+    if p.syntax.paints_members && (is_member || (next == '.' && to < line.len && line[to] == '.')) { return .Function }
+    if is_all_caps(word) { return .Number }
+    if std.text.is_ascii_upper(word[0]) { .Type } else { .Plain }
+}
+
+/// Colours a line of YAML or TOML up to its value; returns where the value starts.
+priv fn Painter.key(p: Painter, line: [u8], mut out: Vec<Paint>) -> u64 {
+    let from = skip_blank(line, 0)
+    while p.lang is .Yaml && from < line.len && line[from] == '-' && (from + 1 == line.len || is_blank(line[from + 1])) {
+        from = skip_blank(line, from + 1)
+    }
+    let to = from
+    let mark: u8 = if p.lang is .Yaml { ':' } else { '=' }
+    if from < line.len && (line[from] == '"' || line[from] == '\'') {
+        to = quoted_end(line, from) ?? return 0
+    }
+    while to < line.len && line[to] != mark && line[to] != '#' { to += 1 }
+    if to >= line.len || line[to] != mark || to == from { return 0 }
+    if p.lang is .Yaml && to + 1 < line.len && !is_blank(line[to + 1]) { return 0 }
+    fill(mut out, from, .Operator)
+    fill(mut out, to, .Type)
+    to
+}
+
+/// Colours the next line: one `Paint` per byte.
+pub fn Painter.paint(mut p: Painter, line: [u8]) -> Vec<Paint> {
+    let out: Vec<Paint> = Vec.with_capacity(line.len)
+    let at: u64 = 0
+    match p.carry {
+        .Nothing => if p.lang is .Yaml | .Toml { at = p.key(line, mut out) },
+        .Comment(depth) => {
+            at = p.comment_end(line, 0, depth)
+            fill(mut out, at, .Comment)
+        },
+        .Quoted(quote) => {
+            at = p.quote_end(line, 0, quote.to_u64())
+            fill(mut out, std.num.min(at, line.len), .Text)
+        },
+    }
+    // Where the previous word is, while nothing but blanks has followed it.
+    let word: (u64, u64) = (0, 0)
+    while at < line.len {
+        let from = at
+        let b = line[at]
+        if is_blank(b) {
+            at = skip_blank(line, at)
+            fill(mut out, at, .Plain)
+            continue
+        }
+        let previous = line[word.0..word.1]
+        word = (0, 0)
+        if p.starts_comment(line, at) {
+            fill(mut out, line.len, .Comment)
+            break
+        }
+        if p.syntax.block_comment is .Some(marks) && std.bytes.starts_with(line[at..], marks.0) {
+            at = p.comment_end(line, at + marks.0.len(), 1)
+            fill(mut out, at, .Comment)
+            continue
+        }
+        if p.quote_at(line, at) is .Some(quote) {
+            at = std.num.min(p.quote_end(line, at + p.syntax.quotes[quote].open.len(), quote), line.len)
+            let is_key = p.lang is .Json && byte_after(line, at) == ':'
+            fill(mut out, at, if is_key { .Type } else { .Text })
+            continue
+        }
+        if p.lang is .Rust && b == '\'' {
+            if char_literal_end(line, at) is .Some(end) {
+                at = end
+                fill(mut out, at, .Text)
+                continue
+            }
+        }
+        if p.lang is .JavaScript | .TypeScript | .Tsx && b == '/' {
+            if regex_end(line, at) is .Some(end) {
+                at = std.num.min(end, line.len)
+                fill(mut out, at, .Text)
+                continue
+            }
+        }
+        if p.lang is .C | .Cpp && b == '#' && skip_blank(line, 0) == at {
+            at = word_end(line, skip_blank(line, at + 1))
+            let includes = std.bytes.ends_with(line[..at], "include")
+            fill(mut out, at, .Keyword)
+            if includes && byte_after(line, at) == '<' {
+                fill(mut out, line.len, .Text)
+                break
+            }
+            continue
+        }
+        if std.text.is_ascii_digit(b) {
+            at = number_end(line, at)
+            fill(mut out, at, .Number)
+            continue
+        }
+        if p.is_name(b) && b != '-' {
+            while at < line.len && p.is_name(line[at]) { at += 1 }
+            // A one or two letter prefix belongs to the string after it: `f"..."`, `b'...'`.
+            let prefixes_text = at - from <= 2 && at < line.len && (line[at] == '"' || line[at] == '\'') && p.lang is .Python | .Rust | .Cpp
+            let paint: Paint = if prefixes_text { .Text } else { p.name(line, from, at, previous) }
+            fill(mut out, at, paint)
+            word = (from, at)
+            continue
+        }
+        at += char_at(line, at).1
+        fill(mut out, at, if b < 0x80 { .Operator } else { .Plain })
+    }
+    out
+}
+
+priv fn Painter.starts_comment(p: Painter, line: [u8], at: u64) -> bool {
+    for mark in p.syntax.line_comments {
+        if std.bytes.starts_with(line[at..], mark) {
+            // `#` inside a word, as in `$#` or `a#b`, is not a comment.
+            return mark != "#" || at == 0 || is_blank(line[at - 1]) || !(p.lang is .Bash | .Yaml)
+        }
+    }
+    false
+}
+
+priv fn Painter.quote_at(p: Painter, line: [u8], at: u64) -> Option<u64> {
+    for i in 0..p.syntax.quotes.len() {
+        if std.bytes.starts_with(line[at..], p.syntax.quotes[i].open) { return .Some(i) }
+    }
+    .None
+}
+
+/// Colours line `target` of `lines`, reading the `radius` lines above it for context.
+pub fn paint_in_context(lang: Lang, lines: [str], target: u64, radius: u64) -> Vec<Paint> {
+    let p = Painter.new(lang)
+    let from = if target > radius { target - radius } else { 0 }
+    for i in from..target { let _ = p.paint(lines[i]) }
+    p.paint(lines[target])
+}

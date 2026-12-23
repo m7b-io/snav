@@ -1,0 +1,41 @@
+/// Benchmarks of the loops that decide how fast snav feels; run them with `mise run bench`.
+namespace snav
+
+priv const BENCH_LINE: str = "export const symbol42Handler = (input42: number) => input42 + 3 // const value = user.name"
+
+/// Ranking one candidate's line against a query.
+pub fn bench_fuzzy_score(mut b: std.perf.Bencher) -> u64 {
+    let q = Query.parse("handler")
+    let sum: u64 = 0
+    while b.step() {
+        if fuzzy_score(BENCH_LINE, q) is .Some(s) { sum = sum.wrapping_add(s.span) }
+    }
+    sum
+}
+
+/// Rejecting an ordinary line, which is what a scan mostly does.
+pub fn bench_reject_line(mut b: std.perf.Bencher) -> u64 {
+    let hits: u64 = 0
+    while b.step() {
+        if is_declaration("        return self.items.get(index).unwrap_or_default();") { hits += 1 }
+    }
+    hits
+}
+
+/// Finding the name a line declares when only the key patterns can tell.
+pub fn bench_find_key(mut b: std.perf.Bencher) -> u64 {
+    let keys = KeyFinder.new()
+    let sum: u64 = 0
+    while b.step() {
+        if keys.find("export interface QueryEngineOptions {", "src/engine.ts", .Declarations) is .Text { to, .. } { sum = sum.wrapping_add(to.to_u64()) }
+    }
+    sum
+}
+
+/// Colouring one line with 40 lines of context above it.
+pub fn bench_highlight_in_context(mut b: std.perf.Bencher) -> u64 {
+    let lines: Vec<str> = std.Vec.filled(41, BENCH_LINE.clone())
+    let sum: u64 = 0
+    while b.step() { sum = sum.wrapping_add(paint_in_context(.TypeScript, lines, 40, 40).len()) }
+    sum
+}

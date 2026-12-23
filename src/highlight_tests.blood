@@ -1,0 +1,89 @@
+namespace snav
+
+/// `line` with each run of one paint as `Paint(text)`, blanks and plain text bare.
+priv fn painted(lang: Lang, lines: [str]) -> str {
+    let last = lines.len - 1
+    let paints = paint_in_context(lang, lines, last, 40)
+    let line = lines[last]
+    let out = ""
+    let at: u64 = 0
+    while at < line.len() {
+        let end = at + 1
+        while end < line.len() && paints[end] == paints[at] { end += 1 }
+        let run = line[at..end].clone()
+        out.push(match paints[at] {
+            .Plain => run,
+            .Keyword => "K($run)",
+            .Type => "T($run)",
+            .Function => "F($run)",
+            .Text => "S($run)",
+            .Number => "N($run)",
+            .Comment => "C($run)",
+            .Operator => run,
+        })
+        at = end
+    }
+    out
+}
+
+test "each language colours a declaration" {
+    let cases: [(Lang, str, str); 19] = [
+        (.Go, "func (s *Server) Run(n int) error {", "K(func) (s *T(Server)) F(Run)(n T(int)) T(error) {"),
+        (.Rust, "pub fn get<'a>(k: &'a str) -> u8 { 'x' }", "K(pub) K(fn) F(get)<'a>(k: &'a T(str)) -> T(u8) { S('x') }"),
+        (.Zig, "pub fn main() !void {}", "K(pub) K(fn) F(main)() !T(void) {}"),
+        (.CSharp, "public class SearchIndex {}", "K(public) K(class) T(SearchIndex) {}"),
+        (.Java, "public class SearchIndex {}", "K(public) K(class) T(SearchIndex) {}"),
+        (.Kotlin, "data class SearchIndex(val id: Int)", "K(data) K(class) T(SearchIndex)(K(val) id: T(Int))"),
+        (.Php, "function search_index($$q) { // go", "K(function) F(search_index)($$q) { C(// go)"),
+        (.Ruby, "def search_index; end # x", "K(def) F(search_index); K(end) C(# x)"),
+        (.Python, "async def run(x=None): return f'{x}'", "K(async) K(def) F(run)(x=N(None)): K(return) S(f'{x}')"),
+        (.JavaScript, "const re = /a\\/b/g, n = 1.5e3 / 2", "K(const) re = S(/a\\/b/g), n = N(1.5e3) / N(2)"),
+        (.TypeScript, "export type Id = string | null", "K(export) K(type) T(Id) = T(string) | N(null)"),
+        (.Tsx, "const a = `x$${b}`", "K(const) a = S(`x$${b}`)"),
+        (.Swift, "final class ServiceManager {}", "K(final) K(class) T(ServiceManager) {}"),
+        (.Bash, "if [ $$# -gt 0 ]; then echo 'a' # b", "K(if) [ $$# -gt N(0) ]; K(then) echo S('a') C(# b)"),
+        (.C, "#include <stdio.h>", "K(#include)S( <stdio.h>)"),
+        (.Cpp, "static const int MAX_LEN = 0x1F; /* a */ x", "K(static) K(const) T(int) N(MAX_LEN) = N(0x1F); C(/* a */) x"),
+        (.Json, "\"count\": 42, \"a\"", "T(\"count\"): N(42), S(\"a\")"),
+        (.Yaml, "- name: \"web\" # x", "- T(name): S(\"web\") C(# x)"),
+        (.Toml, "log.level = \"debug\"", "T(log.level )= S(\"debug\")"),
+    ]
+    for c in cases { std.test.assert_eq("${c.0}", painted(c.0, [c.1.clone()]), c.2) }
+}
+
+test "comments and strings carry over from earlier lines" {
+    assert painted(.Go, ["/* a", "b */ x"]) == "C(b */) x"
+    assert painted(.Rust, ["/* a /* b */", "c */ x"]) == "C(c */) x"
+    assert painted(.C, ["/* a /* b */", "x"]) == "x"
+    assert painted(.Python, ["s = \"\"\"a", "b\"\"\" + c"]) == "S(b\"\"\") + c"
+    assert painted(.Go, ["s := \"a", "b"]) == "b"
+}
+
+test "every line gets one paint per byte, whatever it holds" (seed: u64) {
+    let pieces: [str; 24] = ["\"", "'", "`", "\\", "/*", "*/", "//", "#", "é", "\t", "a", "=begin", "=end", "\"\"\"", "'''", "1.", "e+", "/", "[", "]", ":", "- ", "r#\"", "$$"]
+    let state = seed * 104729 + 7
+    for l in LANG_NAMES {
+        let painter = Painter.new(l.0)
+        for _ in 0u64..60u64 {
+            let line = ""
+            for _ in 0u64..7u64 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                line.push(pieces[(state >> 33) % pieces.len()])
+            }
+            std.test.assert_eq("${l.1}: $line", painter.paint(line).len(), line.len())
+        }
+    }
+}
+
+test "the README lists exactly the languages with highlighting" {
+    provide { std.sys.Host } {
+        let readme = std.sys.Fs.read_text("README.md")?
+        let marker = "Syntax-highlighted preview currently supports:\n\n"
+        let list = readme[readme.find(marker)? + marker.len()..].clone()
+        let listed = [l[2..].clone() for l in list[..list.find("\n\n")?].clone().split("\n")]
+        let known = [l.1.clone() for l in LANG_NAMES]
+        listed.sort()
+        known.sort()
+        assert listed == known
+    }
+}

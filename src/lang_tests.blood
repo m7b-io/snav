@@ -1,0 +1,32 @@
+namespace snav
+
+test "a file's language comes from its name" {
+    let cases: [(str, Lang); 22] = [
+        ("App/Core/Service.swift", .Swift), ("main.go", .Go), ("lib.rs", .Rust), ("build.zig", .Zig),
+        ("Program.cs", .CSharp), ("Main.java", .Java), ("Script.kts", .Kotlin), ("index.phtml", .Php),
+        ("lib/Gemfile", .Ruby), (".irbrc", .Ruby), ("main.py", .Python), ("main.cjs", .JavaScript),
+        ("main.ts", .TypeScript), ("main.tsx", .Tsx), (".zshrc", .Bash), ("main.h", .C), ("main.hxx", .Cpp),
+        ("a.JSON", .Json), ("a.yml", .Yaml), ("Cargo.toml", .Toml), ("notes.txt", .Plain), ("go", .Plain),
+    ]
+    for c in cases { std.test.assert_eq(c.0, Lang.detect(c.0), c.1) }
+}
+
+test "a script's language comes from its first line" {
+    assert Lang.detect_script("script", "#!/usr/bin/env python") == .Python
+    assert Lang.detect_script("script", "#!/usr/bin/env ruby") == .Ruby
+    assert Lang.detect_script("script", "#!/bin/sh") == .Bash
+    assert Lang.detect_script("script", "python") == .Plain
+    assert Lang.detect_script("a.go", "#!/bin/sh") == .Go
+}
+
+test "a default scan reads sources for declarations and configuration for keys" {
+    for name in ["main.go", "x.td", "x.inc", "Rakefile", ".bashrc", "run.zsh", "index.php4"] {
+        std.test.assert_eq(name, Content.of(name), .Declarations)
+    }
+    for name in ["a.json5", "a.yml", ".env", ".env.local", ".envrc", "x.csproj", "main.tf", ".eslintrc.json"] {
+        std.test.assert_eq(name, Content.of(name), .Config)
+    }
+    for name in ["README.md", "go.mod", "LICENSE", "a.png", ".gitignore"] {
+        std.test.assert_eq(name, Content.of(name), .Neither)
+    }
+}

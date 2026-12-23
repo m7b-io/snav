@@ -1,0 +1,68 @@
+/// Times scanning, caching and searching the repository `SNAV_BENCH_ROOT` names, such as a checkout
+/// of LLVM: `SNAV_BENCH_ROOT=/path/to/llvm mise run bench-repo`. Without it, this passes at once.
+namespace snav
+
+priv const BENCH_QUERIES: [str; 6] = ["LLVMContext", "DenseMap", "PassManager", "APInt", "SmallVector", "StringRef"]
+priv const TYPED: [str; 10] = [
+    "l", "ll", "llvm", "llvmc", "llvmco", "llvmcon", "llvmcont", "llvmconte", "llvmcontex", "llvmcontext",
+]
+priv const ROUNDS: u64 = 10
+
+/// Prints the median of `ROUNDS` runs of `work`, after one to warm up. `work` answers a count that
+/// must not be zero, so a benchmark that finds nothing is noticed.
+priv fn measure(name: str, work: () -> u64) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = work()
+    let times: Vec<u64> = []
+    let count: u64 = 0
+    for _ in 0..ROUNDS {
+        let from = std.sys.Clock.now()
+        count = work()
+        times.push(std.sys.Clock.now() - from)
+    }
+    times.sort()
+    let ms = std.text.fmt_f64_fixed(times[ROUNDS / 2].to_f64() / 1_000_000.0, 1)
+    std.sys.Stdio.write_out("$name\t$ms ms\t$count\n")?
+}
+
+/// Scans `config.root`; with a cache path in `user`, saves the index too.
+priv fn scan_once(config: ScanConfig, user: UserPaths, workers: u64) -> Index needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let stop = std.sync.Atomic.new(false)
+    let events = std.sync.Channel.new<ScanEvent>(0)
+    scan(config, user, workers, stop, events)
+    let all = Index.new()
+    while events.try_recv() is .Ok(event) {
+        if move event is .Found { index } { all.append(index) }
+    }
+    std.sync.Channel.release(events)
+    all
+}
+
+test "timings of the repository at SNAV_BENCH_ROOT" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let root = std.sys.Env.var("SNAV_BENCH_ROOT") ?? ""
+        if root.is_empty() { return }
+        let config = ScanConfig { root: std.sys.Fs.resolve(root)?, pattern: "", no_ignore: false, exclude_tests: false }
+        let temp = std.r#test.TempDir.with_prefix("snav-bench")?
+        defer { let _ = try temp.close() }
+        let cache = std.path.join(temp.path(), "index")
+        let bare = UserPaths { home: "/none", config: "/none", cache: .None }
+        let saving = UserPaths { cache: .Some(cache.clone()), ..bare.clone() }
+        let workers = std.num.max(2, std.tasks.Tasks.width()) - 1
+
+        measure("scan", { => scan_once(config, bare, workers).items.len() })?
+        measure("scan and save index", { => scan_once(config, saving, workers).items.len() })?
+        measure("load index", { => match cached(cache, config) { .Some(ix) => ix.items.len(), .None => 0 } })?
+        measure("load index and search", { => match cached(cache, config) {
+            .Some(ix) => ix.search(Query.parse("LLVMContext")).hits.len(),
+            .None => 0,
+        } })?
+
+        let ix = scan_once(config, bare, workers)
+        for q in BENCH_QUERIES { measure("search $q", { => ix.search(Query.parse(q)).hits.len() })? }
+        measure("type llvmcontext letter by letter", { =>
+            let found = ix.search(Query.parse(TYPED[0]))
+            for q in TYPED[1..] { found = ix.narrow(Query.parse(q), found) }
+            found.hits.len()
+        })?
+    }
+}
