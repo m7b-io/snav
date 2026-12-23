@@ -33,3 +33,9 @@ test "alternatives in braces may hold braces" {
     for path in ["dir/foo.go", "dir/bar.go", "dir/baz.go", "a1", "b2"] { std.test.assert_eq(path, rules.verdict(path, false), .Some(.Ignore)) }
     for path in ["dir/qux.go", "dir/{bar,baz}.go", "a3"] { std.test.assert_eq(path, rules.verdict(path, false), .None) }
 }
+
+test "braces in classes and after backslashes are ordinary characters" {
+    let rules = RuleSet.parse("{a[{],b}.go\nx[,}]{1,2}\n\\{c,d\\}\n")
+    for path in ["a{.go", "b.go", "x,1", "x}2", "{c,d}"] { std.test.assert_eq(path, rules.verdict(path, false), .Some(.Ignore)) }
+    for path in ["a.go", "x1", "c", "d"] { std.test.assert_eq(path, rules.verdict(path, false), .None) }
+}

@@ -17,7 +17,7 @@ pub fn update_usage(program: str) -> str {
 /// The directory that holds `executable`, past any symbolic link to it.
 pub fn install_dir(executable: str) -> str needs { std.sys.Fs } {
     let real = std.sys.Fs.resolve(executable) ?? executable.clone()
-    std.path.parent(with_slashes(real)) ?? "."
+    parent_of(with_slashes(real))
 }
 
 /// Runs `argv` on the user's own terminal; fails unless it succeeds.

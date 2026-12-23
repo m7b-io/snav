@@ -10,27 +10,33 @@ priv fn is_installed(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     std.sys.which(program, .AllowScripts) is .Some(_)
 }
 
-/// `argv` for a Windows batch file, which only `cmd.exe` runs. It reads the arguments once more, and they
-/// can hold the name of any file in a repository, so what it would act on is refused.
-pub fn script_command(argv: Vec<str>) -> Vec<str> fails { Refusal } {
-    for word in argv {
+/// How the shell `cmd` runs the batch file at `path` with `args`. It reads them all once more, and they can
+/// hold the name of any file in a repository, so what it would act on is refused.
+pub fn script_command(cmd: str, path: str, args: [str]) -> Vec<str> fails { Refusal } {
+    // Without `call`, `cmd.exe` drops the quotes of a path with blanks.
+    let out: Vec<str> = [cmd.clone(), "/d", "/c", "call", path.replace("/", "\\")]
+    for word in args { out.push(word.clone()) }
+    for word in out[4..] {
         let bytes: [u8] = word
         for b in b"\"%&|<>^\r\n" {
             if std.bytes.find_byte(bytes, 0, bytes.len, b) < bytes.len { fail Refusal { why: "cannot give a script this safely: $word" } }
         }
     }
-    // Without `call`, `cmd.exe` drops the quotes of a program with blanks in its path.
-    let out: Vec<str> = ["cmd.exe", "/d", "/c", "call", argv[0].replace("/", "\\")]
-    for i in 1..argv.len() { out.push(argv[i].clone()) }
     out
 }
 
-/// Whether Windows finds a batch file for `program`, such as `code.cmd` for `code`.
-priv fn is_script(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    if !(std.os.target() is .Windows) { return false }
-    let .Some(path) = std.sys.which(program, .AllowScripts) else { return false }
+/// `argv` for Windows, with the program that `PATH` leads to spelled out. Windows itself would first look in
+/// the current directory, which may be a repository with a `code.cmd` of its own.
+priv fn windows_command(argv: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Refusal } {
+    let .Some(path) = std.sys.which(argv[0], .AllowScripts) else { fail Refusal { why: "command not found: ${argv[0]}" } }
     let name = std.text.ascii_lower_str(path)
-    name.ends_with(".cmd") || name.ends_with(".bat")
+    if name.ends_with(".cmd") || name.ends_with(".bat") {
+        let .Some(cmd) = std.sys.which("cmd.exe", .BinaryOnly) else { fail Refusal { why: "command not found: cmd.exe" } }
+        return script_command(cmd, path, argv[1..])?
+    }
+    let out: Vec<str> = [path]
+    for i in 1..argv.len() { out.push(argv[i].clone()) }
+    out
 }
 
 /// Runs `argv` away from the terminal, giving it `input`; answers what it printed, if `capture`.
@@ -38,7 +44,7 @@ priv fn is_script(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
 /// and waiting for that one to close its output would hang.
 priv fn run_quietly(argv: Vec<str>, input: str, capture: bool) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refusal } {
     let program = argv[0].clone()
-    let command = std.sys.argv_command(if is_script(program) { script_command(argv)? } else { argv.clone() })
+    let command = std.sys.argv_command(if std.os.target() is .Windows { windows_command(argv)? } else { argv.clone() })
     if !capture { command.stdout = .Null }
     command.stderr = .Null
     try {

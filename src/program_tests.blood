@@ -106,7 +106,14 @@ test "update downloads the installer and runs it for the given directory" {
 }
 
 test "a batch file is given nothing that cmd.exe acts on" {
-    assert script_command(["C:/my apps/code.cmd", "--goto", "C:/a b/x.go:1:2"])?
-        == ["cmd.exe", "/d", "/c", "call", "C:\\my apps\\code.cmd", "--goto", "C:/a b/x.go:1:2"]
-    for name in ["a&calc.go", "%PATH%.go", "a|b", "a>b", "a^b", "a\"b"] { assert (try script_command(["code", name.clone()])).is_err() }
+    assert script_command("C:/cmd.exe", "C:/my apps/code.cmd", ["--goto", "C:/a b/x.go:1:2"])?
+        == ["C:/cmd.exe", "/d", "/c", "call", "C:\\my apps\\code.cmd", "--goto", "C:/a b/x.go:1:2"]
+    for name in ["a&calc.go", "%PATH%.go", "a|b", "a>b", "a^b", "a\"b"] { assert (try script_command("cmd", "code", [name.clone()])).is_err() }
+    assert (try script_command("cmd", "C:/a&b/code.cmd", [])).is_err()
+}
+
+test "a drive is not part of the path on it" {
+    assert split_drive("C:/", true) == ("C:", "/") && split_drive("C:/a/b", true) == ("C:", "/a/b")
+    assert split_drive("/a:/b", true) == ("", "/a:/b") && split_drive("C:/a", false) == ("", "C:/a")
+    assert normalized("/a/./b/../c/") == "/a/c" && normalized("/") == "/" && parent_of("/a") == "/"
 }

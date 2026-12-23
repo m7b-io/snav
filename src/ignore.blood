@@ -36,11 +36,23 @@ pub enum Verdict { Ignore, Keep }
 @derive(Default)
 pub struct RuleSet { priv rules: Vec<Rule> }
 
+/// Past the character at `at`, or the whole escape or class that begins there.
+priv fn glob_token_end(glob: [u8], at: u64) -> u64 {
+    if glob[at] == '\\' { return std.num.min(at + 2, glob.len) }
+    if glob[at] != '[' { return at + 1 }
+    let from = at + 1
+    if from < glob.len && (glob[from] == '!' || glob[from] == '^') { from += 1 }
+    // A `]` that comes first stands for itself.
+    let end = std.bytes.find_byte(glob, std.num.min(from + 1, glob.len), glob.len, ']')
+    if end == glob.len { at + 1 } else { end + 1 }
+}
+
 /// Splits the first `{a,b}` of `glob` into one glob per alternative, and those again. Alternatives may
 /// hold braces of their own.
 priv fn expand_braces(glob: str, mut out: Vec<str>) {
     let b: [u8] = glob
-    let open = std.bytes.find_byte(b, 0, b.len, '{')
+    let open: u64 = 0
+    while open < b.len && b[open] != '{' { open = glob_token_end(b, open) }
     // Where each alternative begins, and one past where the last ends.
     let starts: Vec<u64> = [open + 1]
     let depth: u64 = 0
@@ -50,7 +62,7 @@ priv fn expand_braces(glob: str, mut out: Vec<str>) {
         if b[close] == '}' { depth -= 1 }
         if depth == 0 { break }
         if b[close] == ',' && depth == 1 { starts.push(close + 1) }
-        close += 1
+        close = glob_token_end(b, close)
     }
     if close == b.len || out.len() > 64 {
         out.push(glob.clone())
@@ -273,9 +285,9 @@ priv fn git_common_dir(dir: str) -> str needs { std.sys.Fs } {
     let dot_git = std.path.join(dir, ".git")
     let pointer = std.text.from_utf8_lossy(read_optional(dot_git))
     if !pointer.starts_with("gitdir:") { return dot_git }
-    let target = pointer[7..].clone().trim()
+    let target = with_slashes(pointer[7..].clone().trim())
     let git_dir = if is_absolute(target) { target } else { std.path.join(dir, target) }
-    let common = std.text.from_utf8_lossy(read_optional(std.path.join(git_dir, "commondir"))).trim()
+    let common = with_slashes(std.text.from_utf8_lossy(read_optional(std.path.join(git_dir, "commondir"))).trim())
     if common.is_empty() { git_dir } else if is_absolute(common) { common } else { std.path.join(git_dir, common) }
 }
 
@@ -351,7 +363,7 @@ priv fn global_rules(user: UserPaths) -> RuleSet needs { std.sys.Fs } {
 
 /// The rules that apply above and outside `root`, an absolute path.
 pub fn Rules.above(root: str, user: UserPaths) -> Rules needs { std.sys.Fs } {
-    let rules = Rules { dirs: [], global: global_rules(user), root_prefix: if root == "/" { 1 } else { root.len() + 1 } }
+    let rules = Rules { dirs: [], global: global_rules(user), root_prefix: if root.ends_with("/") { root.len() } else { root.len() + 1 } }
     let bytes: [u8] = root
     for i in 0..bytes.len {
         if bytes[i] != '/' || i + 1 == bytes.len { continue }

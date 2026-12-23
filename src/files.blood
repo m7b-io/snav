@@ -64,3 +64,21 @@ pub fn is_absolute(path: str) -> bool {
     let b: [u8] = path
     path.starts_with("/") || (std.os.target() is .Windows && b.len > 2 && b[1] == ':' && b[2] == '/')
 }
+
+/// The drive that `path` begins with on Windows, and the rest; elsewhere there is none.
+pub fn split_drive(path: str, is_windows: bool) -> (str, str) {
+    let b: [u8] = path
+    if is_windows && b.len > 1 && b[1] == ':' { (path[..2].clone(), path[2..].clone()) } else { ("", path.clone()) }
+}
+
+/// The absolute `path` without `.` and `..`.
+pub fn normalized(path: str) -> str {
+    let (drive, rest) = split_drive(path, std.os.target() is .Windows)
+    "$drive${std.path.normalize(rest)}"
+}
+
+/// The directory that holds the absolute `path`.
+pub fn parent_of(path: str) -> str {
+    let (drive, rest) = split_drive(path, std.os.target() is .Windows)
+    "$drive${std.path.parent(rest) ?? "/"}"
+}

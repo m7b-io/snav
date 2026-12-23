@@ -36,4 +36,4 @@ jobs:
         run: mise run ci
 
       - name: Build for Linux and Windows
-        run: mise x -- tools/release-build 0.0.0 linux-amd64 linux-arm64 windows-amd64 windows-arm64
+        run: mise x -- tools/release-build 0.0.0 linux-amd64 windows-amd64

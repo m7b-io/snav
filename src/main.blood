@@ -15,11 +15,11 @@ priv fn program_name() -> str needs { std.sys.Process } {
 /// `path` made absolute. Like a shell, it keeps the symbolic links the user came through.
 priv fn absolute(given: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let path = with_slashes(given)
-    if is_absolute(path) { return std.path.normalize(path) }
+    if is_absolute(path) { return normalized(path) }
     let here = with_slashes(std.sys.Fs.resolve(".") ?? "/")
     let named = std.sys.Env.var("PWD") ?? ""
     let is_same = named.starts_with("/") && (std.sys.Fs.resolve(named) ?? "") == here
-    std.path.normalize(std.path.join(if is_same { named } else { here }, path))
+    normalized(std.path.join(if is_same { named } else { here }, path))
 }
 
 /// Performs what a key asked for; `false` ends the program.
