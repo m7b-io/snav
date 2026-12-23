@@ -89,6 +89,8 @@ pub fn ColorDepth.detect() -> ColorDepth needs { std.sys.Env } {
     if !(std.sys.Env.var("NO_COLOR") ?? "").is_empty() { return .None }
     let term = std.sys.Env.var("TERM") ?? ""
     if term == "dumb" { return .None }
+    // Every console that understands escape codes at all shows these colours, and announces nothing.
+    if std.os.target() is .Windows { return .True }
     let announced = std.text.ascii_lower_str(std.sys.Env.var("COLORTERM") ?? "")
     if announced == "truecolor" || announced == "24bit" { return .True }
     if term.contains("kitty") || term.contains("ghostty") || term.contains("direct") { return .True }

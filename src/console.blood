@@ -26,15 +26,15 @@ pub extern service ConsoleSys {
     fn screen_info(handle: u64, mut info: std.sys.WinConsoleScreenBufferInfo) -> i32 = "GetConsoleScreenBufferInfo";
 }
 
-/// What other terminals send for a key that comes without a character: Ctrl-Space always does, the
-/// others on consoles that know no escape codes for input, such as older ones of Windows 10.
+/// What other terminals send for a key that comes without a character. Ctrl-Space always does, as Ctrl
+/// and whichever key has the `@`; the others only on consoles that know no escape codes for input, such
+/// as older ones of Windows 10.
 priv fn bare_key(key: u32, ctrl: bool) -> str {
     match key {
         0x08 => "\x7f",
         0x09 => "\t",
         0x0d => "\r",
         0x1b => "\x1b",
-        0x20 => if ctrl { "\0" } else { "" },
         0x21 => "\x1b[5~",
         0x22 => "\x1b[6~",
         0x23 => "\x1b[F",
@@ -44,7 +44,8 @@ priv fn bare_key(key: u32, ctrl: bool) -> str {
         0x27 => if ctrl { "\x1b[1;5C" } else { "\x1b[C" },
         0x28 => "\x1b[B",
         0x2e => "\x1b[3~",
-        _ => "",
+        // The space bar, digits, letters and punctuation.
+        _ => if ctrl && (key == 0x20 || (key >= 0x30 && key <= 0x5a) || (key >= 0xba && key <= 0xe2)) { "\0" } else { "" },
     }
 }
 

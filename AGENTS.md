@@ -21,7 +21,7 @@ Every file is in `namespace snav`.
 - Ranking: `fuzzy` (one text), `index` (all candidates).
 - Colour: `lang` (which language), `highlight` (the lexer), `theme` and `theme_data`.
 - Interface: `app` (state and keys), `view` (drawing), `text` (cells), `field` (the query), `keys` (decoding input), `screen` (the terminal), `console` (the Windows one).
-- Program: `main`, `options`, `actions` (editor and clipboard), `update`.
+- Program: `main`, `options`, `actions` (editor and clipboard), `clipboard` (the Windows one), `update`.
 - `tools/clang`: the linker driver Blood uses. `tools/release-build`: release archives; Windows is cross-built on Linux.
 - `bin/`, `dist/`, `.blood/`: build output, not tracked.
 
@@ -52,7 +52,7 @@ Do not run two `blood` commands at once in one checkout: they share the store in
 - Bump `CACHE_MAGIC` when `ScanConfig`, `Index` or a type inside them changes shape.
 - A search puts only its best `SORTED_HITS` in order. Call `Index.sort_window` before reading others by position.
 - Values are freed at their last use. `exit_holding` borrows the app so that quitting does not wait for that.
-- Tests do not run on Windows: Blood has no compiler for it. CI only builds it. Try changes to `console`, `screen` or `actions` there by hand or under Wine.
+- Tests do not run on Windows: Blood has no compiler for it. CI only builds it. Try changes to `console`, `clipboard`, `screen` or `actions` there by hand or under Wine.
 - Paths inside snav use `/`, on Windows too. `cmd.exe` gets no argument it would act on: file names come from the repository.
 - File contents never reach the terminal unescaped: draw through `Row` and `glyphs`.
 

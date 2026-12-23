@@ -153,19 +153,22 @@ priv fn first_installed(commands: Vec<Vec<str>>) -> Vec<str> needs { std.sys.Env
     fail Refusal { why: "no clipboard utility found (install wl-clipboard, xclip, or xsel)" }
 }
 
-pub fn copy_text(text: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refusal } {
+pub fn copy_text(text: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, ClipboardSys } fails { Refusal } {
+    if std.os.target() is .Windows {
+        if !set_clipboard(text) { fail Refusal { why: "the clipboard is in use" } }
+        return
+    }
     let argv = first_installed(match std.os.target() {
         .MacOs => [["pbcopy"]],
-        .Windows => [["clip"]],
         _ => [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]],
     })?
     let _ = run_quietly(argv, text, false)?
 }
 
-pub fn paste_text() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refusal } {
+pub fn paste_text() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, ClipboardSys } fails { Refusal } {
+    if std.os.target() is .Windows { return get_clipboard() ?? fail Refusal { why: "there is no text on the clipboard" } }
     let argv = first_installed(match std.os.target() {
         .MacOs => [["pbpaste"]],
-        .Windows => [["powershell", "-NoProfile", "-Command", "Get-Clipboard"]],
         _ => [["wl-paste", "--no-newline"], ["xclip", "-selection", "clipboard", "-out"], ["xsel", "--clipboard", "--output"]],
     })?
     run_quietly(argv, "", true)?

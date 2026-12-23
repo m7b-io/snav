@@ -6,12 +6,14 @@ Package {
     entry: "snav.main"
     toolchain: "0.0.19"
     deps: []
-    // No C sources or symbols of our own: `std.os.Libc` is what `poll` and the terminal's
-    // abnormal-exit cleanup go through.
+    // No C sources. `poll` and the terminal's abnormal-exit cleanup go through `std.os.Libc`; the
+    // symbols are for the Windows console and clipboard.
     ffi: Ffi {
         symbols: [
             "GetStdHandle", "GetConsoleMode", "SetConsoleMode", "WaitForSingleObject", "ReadConsoleInputW",
-            "GetConsoleScreenBufferInfo",
+            "GetConsoleScreenBufferInfo", "OpenClipboard", "CloseClipboard", "EmptyClipboard", "SetClipboardData",
+            "GetClipboardData", "GlobalAlloc", "GlobalFree", "GlobalSize", "GlobalLock", "GlobalUnlock", "RtlMoveMemory",
+            "RtlCopyMemory", "Sleep",
         ]
     }
 }

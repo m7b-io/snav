@@ -117,3 +117,8 @@ test "a drive is not part of the path on it" {
     assert split_drive("/a:/b", true) == ("", "/a:/b") && split_drive("C:/a", false) == ("", "C:/a")
     assert normalized("/a/./b/../c/") == "/a/c" && normalized("/") == "/" && parent_of("/a") == "/"
 }
+
+test "text for the Windows clipboard is UTF-16" {
+    assert to_utf16("aß").view_of().eq(b"a\x00\xdf\x00\x00\x00") && to_utf16("😀").view_of().eq(b"\x3d\xd8\x00\xde\x00\x00")
+    assert from_utf16(to_utf16("größe 😀 見")) == "größe 😀 見" && from_utf16(b"a\x00\x00\x00b\x00") == "a" && from_utf16([]) == ""
+}

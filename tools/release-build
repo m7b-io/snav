@@ -75,7 +75,7 @@ XML
   echo '1 24 "snav.manifest"' >"$code/snav.rc"
   (cd "$code" && zig rc /:auto-includes none snav.rc snav.res)
   zig cc -target "$1-windows-gnu" -s -Wl,--stack,8388608 -o "$2/snav.exe" "$code"/*.obj "$code/fltused.c" "$code/snav.res" \
-    -lapi-ms-win-core-synch-l1-2-0 -lbcrypt -lws2_32
+    -lapi-ms-win-core-synch-l1-2-0 -lbcrypt -lws2_32 -luser32
 }
 
 for target in "$@"; do

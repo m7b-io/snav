@@ -297,8 +297,8 @@ test "Windows console records become the bytes other terminals send" {
     let out = std.bytes.Bytes.new()
     let released = std.sys.WinInputRecord { d0: 0, ..key_record('x', 0, 0) }
     let twice = std.sys.WinInputRecord { d1: 2, ..key_record('b', 0, 0) }
-    c.decode([key_record('a', 0, 0), released, twice, key_record(0xd83d, 0, 0), key_record(0xde00, 0, 0), key_record(0, 0x20, 8), key_record(0, 0x10, 0)], mut out)
-    assert out.view_of().eq(b"abb\xf0\x9f\x98\x80\x00")
+    c.decode([key_record('a', 0, 0), released, twice, key_record(0xd83d, 0, 0), key_record(0xde00, 0, 0), key_record(0, 0x20, 8), key_record(0, 0x10, 0x10), key_record(0, 0x11, 0x18), key_record(0, 0x32, 0x18)], mut out)
+    assert out.view_of().eq(b"abb\xf0\x9f\x98\x80\x00\x00")
 
     let keys = [key_record(0, 0x28, 0), key_record(0, 0x22, 0), key_record(0, 0x24, 0), key_record(0, 0x0d, 0), key_record(0, 0x1b, 0)]
     out.clear()
