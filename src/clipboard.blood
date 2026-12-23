@@ -37,6 +37,8 @@ pub extern service ClipboardSys {
 }
 
 priv fn open_clipboard() -> bool needs { ClipboardSys } {
+    // Every function that makes such a call needs this check for itself, or other systems do not build.
+    if !(std.os.target() is .Windows) { return false }
     for _ in 0..OPEN_TRIES {
         if ClipboardSys.open(0) != 0 { return true }
         ClipboardSys.sleep(5)
