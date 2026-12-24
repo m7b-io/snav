@@ -117,7 +117,7 @@ test "the archive for Windows is found in a release's checksums" {
     let text = "$sum  snav_1.2.3_linux_arm64.tar.gz\n$sum  snav_1.2.3_windows_amd64.zip\r\n$sum  snav_1.2.3-rc.1_windows_arm64.zip\n"
     assert listed_for_windows(text, "amd64") is .Some(l) && l.version == "1.2.3" && l.name == "snav_1.2.3_windows_amd64.zip"
     assert listed_for_windows(text, "arm64") is .Some(l) && l.version == "1.2.3-rc.1" && l.sha256 == "0123456789abcdef".repeat(4)
-    assert listed_for_windows("$sum  snav_1/../2_windows_arm64.zip\nabc  snav_1_windows_arm64.zip\n", "arm64") is .None
+    assert listed_for_windows("$sum  snav_1/../2_windows_arm64.zip\nabc  snav_1_windows_arm64.zip\n$sum  snav_windows_arm64.zip\n", "arm64") is .None
 }
 
 test "updating on Windows checks the archive, and keeps the old program if it is not the listed one" {
@@ -130,7 +130,7 @@ test "updating on Windows checks the archive, and keeps the old program if it is
             for last; do :; done
             case "$$*" in
               *latest/download/checksums.txt*) cp "$${0%/*}/sums" "$$last" ;;
-              *download/v9.9.9/snav_9.9.9_windows_arm64.zip*) printf new > "$$last" ;;
+              *download/v9.9.9/snav_9.9.9_windows_arm64.zip*) cp "$${0%/*}/archive" "$$last" ;;
               *) exit 22 ;;
             esac
 
@@ -140,6 +140,7 @@ test "updating on Windows checks the archive, and keeps the old program if it is
         std.sys.Fs.make_dir_all(target)?
         std.sys.write_text("$target/snav.exe", "running")?
         std.sys.write_text("$target/snav.exe.old", "from an earlier update")?
+        std.sys.write_text("$root/archive", "new")?
         provide { std.sys.Env.Fixed(move std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?) } {
             std.sys.write_text("$root/sums", "${"0".repeat(64)}  snav_9.9.9_windows_arm64.zip\n")?
             let failure = try { update_on_windows(target, root, "arm64")? } catch { Refusal { why } => why }
@@ -148,10 +149,76 @@ test "updating on Windows checks the archive, and keeps the old program if it is
 
             std.sys.write_text("$root/sums", "${std.enc.hex_32(std.crypto.sha256("new"))}  snav_9.9.9_windows_arm64.zip\n")?
             assert update_on_windows(target, root, "arm64")? == "9.9.9"
+
+            std.sys.write_text("$root/archive", "")?
+            std.sys.write_text("$root/sums", "${std.enc.hex_32(std.crypto.sha256(""))}  snav_9.9.9_windows_arm64.zip\n")?
+            let empty = try { update_on_windows(target, root, "arm64")? } catch { Refusal { why } => why }
+            assert empty == "the program in snav_9.9.9_windows_arm64.zip is empty"
         }
         assert std.sys.Fs.read_text("$target/snav.exe")? == "new"
         assert std.sys.Fs.read_text("$target/snav.exe.old")? == "running"
         assert std.sys.Fs.list(target)?.len() == 2
+    }
+}
+
+test "updating on Windows follows SNAV_REQUIRE_SIGNATURE like the installer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        // Has everything but a signature.
+        write_script("$root/curl.exe", """
+            for last; do :; done
+            case "$$*" in
+              *sigstore*) exit 22 ;;
+              *checksums.txt*) cp "$${0%/*}/sums" "$$last" ;;
+              *) printf new > "$$last" ;;
+            esac
+
+            """)?
+        write_script("$root/tar.exe", "cp \"$$2\" \"$$4/$$5\"\n")?
+        std.sys.write_text("$root/sums", "${std.enc.hex_32(std.crypto.sha256("new"))}  snav_9.9.9_windows_arm64.zip\n")?
+        std.sys.Fs.make_dir_all("$root/tools")?
+        write_script("$root/tools/cosign", "exit 1\n")?
+        let without = "/usr/bin:/bin"
+        let with_cosign = "$root/tools:/usr/bin:/bin"
+        let cases: Vec<(str, str, str)> = [
+            (without.clone(), "true", "invalid SNAV_REQUIRE_SIGNATURE: true (expected auto, 0, or 1)"),
+            (without.clone(), "1", "cosign is required to check the signature"),
+            (without.clone(), "", "9.9.9"),
+            (with_cosign.clone(), "auto", "checksums signature not available for v9.9.9"),
+            (with_cosign.clone(), "0", "9.9.9"),
+        ]
+        for c in cases {
+            let env = std.sys.EnvMap.from([("PATH", c.0.clone()), ("SNAV_REQUIRE_SIGNATURE", c.1.clone())])?
+            provide { std.sys.Env.Fixed(move env) } {
+                let answer = try { update_on_windows(root, root, "arm64")? } catch { Refusal { why } => why }
+                assert answer == c.2
+            }
+        }
+    }
+}
+
+test "a program that cannot be put in place leaves the previous one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        std.sys.write_text("$root/snav.exe", "running")?
+        let missing = try {
+            swap_program("$root/missing", "$root/snav.exe", "$root/snav.exe.old")?
+            ""
+        } catch { Refusal { why } => why }
+        assert missing.starts_with("cannot write $root/snav.exe")
+        assert std.sys.Fs.read_text("$root/snav.exe")? == "running"
+        // Stands in for an old program that is still open: it cannot be removed.
+        std.sys.Fs.make_dir_all("$root/snav.exe.old/x")?
+        let busy = try {
+            swap_program("$root/missing", "$root/snav.exe", "$root/snav.exe.old")?
+            ""
+        } catch { Refusal { why } => why }
+        assert busy.starts_with("cannot remove $root/snav.exe.old, is it still running?")
+        assert std.sys.Fs.read_text("$root/snav.exe")? == "running"
     }
 }
 

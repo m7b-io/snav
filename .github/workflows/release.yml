@@ -149,19 +149,22 @@ jobs:
       - name: Collect archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          path: dist
+          # The runner empties this directory for every job. The workspace may hold an earlier release.
+          path: ${{ runner.temp }}/release
           merge-multiple: true
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@cad07c2e89fa2edd6e2d7bab4c1aa38e53f76003
 
       - name: Sign checksums
-        working-directory: dist
+        working-directory: ${{ runner.temp }}/release
         run: |
-          sha256sum -- *.tar.gz *.zip >checksums.txt
+          release="snav_${VERSION_TAG#v}"
+          sha256sum -- "$release"_{darwin,linux}_{amd64,arm64}.tar.gz "$release"_windows_{amd64,arm64}.zip >checksums.txt
           cosign sign-blob --yes --bundle=checksums.txt.sigstore.json checksums.txt
 
       - name: Publish
+        working-directory: ${{ runner.temp }}/release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: mise x gh@2 -- gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: mise x gh@2 -- gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

@@ -72,35 +72,65 @@ pub fn listed_for_windows(checksums: str, arch: str) -> Option<Listed> {
         let words = std.text.split_whitespace(line)
         if words.len() != 2 || words[0].len() != 64 { continue }
         let end = "_windows_$arch.zip"
-        if !words[1].starts_with("snav_") || !words[1].ends_with(end) { continue }
-        let version = words[1]["snav_".len()..words[1].len() - end.len()].clone()
+        let start = "snav_"
+        if words[1].len() <= start.len() + end.len() || !words[1].starts_with(start) || !words[1].ends_with(end) { continue }
+        let version = words[1][start.len()..words[1].len() - end.len()].clone()
         let plain = true
         for ch in version.chars() {
             let c: u32 = ch
             if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '.' || c == '-' || c == '+') { plain = false }
         }
-        if plain && !version.is_empty() { return .Some(Listed { version, name: words[1].clone(), sha256: std.text.ascii_lower_str(words[0]) }) }
+        if plain { return .Some(Listed { version, name: words[1].clone(), sha256: std.text.ascii_lower_str(words[0]) }) }
     }
     .None
 }
 
-/// Checks that the release workflow signed `checksums` for `version`, if `cosign` is there to tell.
-priv fn check_signature(curl: str, checksums: str, version: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refusal } {
-    let .Some(cosign) = std.sys.which("cosign", .BinaryOnly) else {
-        if std.sys.Env.var("SNAV_REQUIRE_SIGNATURE") == .Some("1") { fail Refusal { why: "cosign is required to check the signature" } }
+/// Checks that the release workflow signed `checksums` for `version`. `SNAV_REQUIRE_SIGNATURE` means what it
+/// does to the installer: `1` insists, `0` makes do without a signature, `auto` insists if `cosign` is there.
+priv fn check_signature(curl: str, checksums: str, version: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+    let found = std.sys.which("cosign", .BinaryOnly)
+    let setting = std.sys.Env.var_non_empty("SNAV_REQUIRE_SIGNATURE") ?? "auto"
+    if setting != "auto" && setting != "0" && setting != "1" {
+        fail Refusal { why: "invalid SNAV_REQUIRE_SIGNATURE: $setting (expected auto, 0, or 1)" }
+    }
+    let is_required = setting == "1" || setting == "auto" && found is .Some(_)
+    let .Some(cosign) = found else {
+        if is_required { fail Refusal { why: "cosign is required to check the signature" } }
+        std.sys.Stdio.eprintln("warning: cosign not found; skipping checksums signature verification")
         return
     }
     let bundle = "$checksums.sigstore.json"
-    download(curl, "$REPOSITORY_URL/releases/download/v$version/checksums.txt.sigstore.json", bundle)?
+    let fetched = try download(curl, "$REPOSITORY_URL/releases/download/v$version/checksums.txt.sigstore.json", bundle)
+    if fetched is .Err(_) {
+        if is_required { fail Refusal { why: "checksums signature not available for v$version" } }
+        std.sys.Stdio.eprintln("warning: checksums signature not available for v$version; continuing with unsigned checksum")
+        return
+    }
     run_attached([
         cosign, "verify-blob", "--bundle", bundle, "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
         "--certificate-identity", "$REPOSITORY_URL/.github/workflows/release.yml@refs/tags/v$version", checksums.clone(),
     ], [])?
 }
 
+/// Renames `exe` to `old` and `new` to `exe`, or leaves `exe` as it was. Windows lets a running program be
+/// renamed, but not replaced or removed, so `old` stays until the next update.
+pub fn swap_program(new: str, exe: str, old: str) needs { std.sys.Fs } fails { Refusal } {
+    let cleared = try std.sys.Fs.remove(old)
+    if cleared is .Err(e) && e.kind != .NotFound { fail Refusal { why: "cannot remove $old, is it still running? ${e.kind}" } }
+    let kept = try std.sys.Fs.rename(exe, old)
+    if kept is .Err(e) && e.kind != .NotFound { fail Refusal { why: "cannot rename $exe: ${e.kind}" } }
+    let placed = try std.sys.Fs.rename(new, exe)
+    if placed is .Err(e) {
+        if kept is .Ok(_) && (try std.sys.Fs.rename(old, exe)) is .Err(_) {
+            fail Refusal { why: "cannot write $exe: ${e.kind}. The previous program is now $old: rename it back to use it" }
+        }
+        fail Refusal { why: "cannot write $exe: ${e.kind}" }
+    }
+}
+
 /// Puts the latest release for `arch` at `dir`/snav.exe, with the `curl.exe` and `tar.exe` that Windows keeps in
 /// `system`. Answers its version.
-pub fn update_on_windows(dir: str, system: str, arch: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refusal } {
+pub fn update_on_windows(dir: str, system: str, arch: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Refusal } {
     let curl = "$system/curl.exe"
     // Beside the old program, so that the new one only has to be renamed.
     let temp = "$dir/snav-update-${std.sys.Process.pid()}"
@@ -110,8 +140,6 @@ pub fn update_on_windows(dir: str, system: str, arch: str) -> str needs { std.sy
     defer { let _ = try std.sys.Fs.remove_tree(temp) }
     let checksums = "$temp/checksums.txt"
     download(curl, "$REPOSITORY_URL/releases/latest/download/checksums.txt", checksums)?
-    let exe = "$dir/snav.exe"
-    let old = "$exe.old"
     try {
         let .Some(listed) = listed_for_windows(std.sys.Fs.read_text(checksums)?, arch) else {
             fail Refusal { why: "the latest release has no build for windows $arch" }
@@ -123,12 +151,9 @@ pub fn update_on_windows(dir: str, system: str, arch: str) -> str needs { std.sy
             fail Refusal { why: "checksum mismatch for ${listed.name}" }
         }
         run_attached(["$system/tar.exe", "-xf", archive.clone(), "-C", temp.clone(), "snav.exe"], [])?
-        // Windows lets a running program be renamed, but not replaced or removed. The next update removes it.
-        let _ = try std.sys.Fs.remove(old)
-        let had_one = (try std.sys.Fs.rename(exe, old)).is_ok()
-        let placed = try std.sys.Fs.rename("$temp/snav.exe", exe)
-        if placed is .Err(_) && had_one { let _ = try std.sys.Fs.rename(old, exe) }
-        placed?
+        let new = "$temp/snav.exe"
+        if std.sys.Fs.lstat(new)?.len == 0 { fail Refusal { why: "the program in ${listed.name} is empty" } }
+        swap_program(new, "$dir/snav.exe", "$dir/snav.exe.old")?
         listed.version
     } catch {
         std.sys.IoError { kind, path } => fail Refusal { why: "$path: $kind" },
