@@ -112,6 +112,49 @@ test "update downloads the installer and runs it for the given directory" {
     }
 }
 
+test "the archive for Windows is found in a release's checksums" {
+    let sum = "0123456789ABCDEF".repeat(4)
+    let text = "$sum  snav_1.2.3_linux_arm64.tar.gz\n$sum  snav_1.2.3_windows_amd64.zip\r\n$sum  snav_1.2.3-rc.1_windows_arm64.zip\n"
+    assert listed_for_windows(text, "amd64") is .Some(l) && l.version == "1.2.3" && l.name == "snav_1.2.3_windows_amd64.zip"
+    assert listed_for_windows(text, "arm64") is .Some(l) && l.version == "1.2.3-rc.1" && l.sha256 == "0123456789abcdef".repeat(4)
+    assert listed_for_windows("$sum  snav_1/../2_windows_arm64.zip\nabc  snav_1_windows_arm64.zip\n", "arm64") is .None
+}
+
+test "updating on Windows checks the archive, and keeps the old program if it is not the listed one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("snav")?
+        defer { let _ = try dir.close() }
+        let root = dir.path().clone()
+        // Stand in for the programs of Windows: the archive is the new program itself.
+        write_script("$root/curl.exe", """
+            for last; do :; done
+            case "$$*" in
+              *latest/download/checksums.txt*) cp "$${0%/*}/sums" "$$last" ;;
+              *download/v9.9.9/snav_9.9.9_windows_arm64.zip*) printf new > "$$last" ;;
+              *) exit 22 ;;
+            esac
+
+            """)?
+        write_script("$root/tar.exe", "cp \"$$2\" \"$$4/$$5\"\n")?
+        let target = "$root/bin"
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.write_text("$target/snav.exe", "running")?
+        std.sys.write_text("$target/snav.exe.old", "from an earlier update")?
+        provide { std.sys.Env.Fixed(move std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?) } {
+            std.sys.write_text("$root/sums", "${"0".repeat(64)}  snav_9.9.9_windows_arm64.zip\n")?
+            let failure = try { update_on_windows(target, root, "arm64")? } catch { Refusal { why } => why }
+            assert failure == "checksum mismatch for snav_9.9.9_windows_arm64.zip"
+            assert std.sys.Fs.read_text("$target/snav.exe")? == "running"
+
+            std.sys.write_text("$root/sums", "${std.enc.hex_32(std.crypto.sha256("new"))}  snav_9.9.9_windows_arm64.zip\n")?
+            assert update_on_windows(target, root, "arm64")? == "9.9.9"
+        }
+        assert std.sys.Fs.read_text("$target/snav.exe")? == "new"
+        assert std.sys.Fs.read_text("$target/snav.exe.old")? == "running"
+        assert std.sys.Fs.list(target)?.len() == 2
+    }
+}
+
 test "a batch file is given nothing that cmd.exe acts on" {
     assert script_command("C:/cmd.exe", "C:/my apps/code.cmd", ["--goto", "C:/a b/x.go:1:2"])?
         == ["C:/cmd.exe", "/d", "/c", "call", "C:\\my apps\\code.cmd", "--goto", "C:/a b/x.go:1:2"]

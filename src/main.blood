@@ -176,7 +176,14 @@ priv fn update_command(args: [str]) -> u8 needs { std.sys.Process, std.sys.Env, 
     try {
         let dir = install_dir(std.sys.Process.self_path()?)
         std.sys.Stdio.write_out("updating snav in $dir\n")?
-        run_update(dir)?
+        if std.os.target() is .Windows {
+            let system = std.path.join(with_slashes(std.sys.Env.var("SystemRoot") ?? "C:/Windows"), "System32")
+            let arch = if std.sys.Env.var("PROCESSOR_ARCHITECTURE") == .Some("ARM64") { "arm64" } else { "amd64" }
+            let version = update_on_windows(dir, system, arch)?
+            std.sys.Stdio.write_out("installed snav $version to $dir/snav.exe\n")?
+        } else {
+            run_update(dir)?
+        }
         0
     } catch {
         Refusal { why } => {

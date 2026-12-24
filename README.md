@@ -74,6 +74,8 @@ Update an existing install in place:
 snav update
 ```
 
+On Windows, install from Git Bash. `snav update` works from any shell.
+
 Optional local install path:
 
 ```bash
