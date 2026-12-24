@@ -6,10 +6,15 @@
 # `intel-stat.c`. Blood uses LTO only if this file is called `clang`.
 case "$(uname -s)" in
   Darwin)
-    case " $* " in
-      *" -c "* | *" -### "*) ;; # Compiles, or asks which linker there is.
-      *" --target=x86_64-apple-"*) set -- "$@" "$(dirname "$0")/intel-stat.c" ;;
-    esac
+    links=yes
+    intel=no
+    for arg in "$@"; do
+      case "$arg" in
+        -c | '-###') links=no ;; # Compiles, or asks which linker there is.
+        --target=x86_64-apple-*) intel=yes ;;
+      esac
+    done
+    if [ $links$intel = yesyes ]; then set -- "$@" "$(dirname "$0")/intel-stat.c"; fi
     exec /usr/bin/clang "$@"
     ;;
   *) exec clang --no-default-config --gcc-toolchain=/usr "$@" ;;

@@ -96,9 +96,12 @@ jobs:
           base64 --decode <<<"$MACOS_NOTARY_KEY_B64" >"$RUNNER_TEMP/signing/notary.p8"
           # `security` cannot read a certificate file with SHA-256 checks and AES, and calls the password wrong.
           cd "$RUNNER_TEMP/signing"
+          # The key is unencrypted in this file, so it must not outlive the conversion.
+          trap 'rm -f "$RUNNER_TEMP/signing/sign.pem"' EXIT
           /usr/bin/openssl pkcs12 -in sign.p12 -passin env:MACOS_SIGN_PASSWORD -nodes -out sign.pem
           /usr/bin/openssl pkcs12 -export -in sign.pem -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
             -passout env:MACOS_SIGN_PASSWORD -out keychain.p12
+          rm -f "$RUNNER_TEMP/signing/sign.pem"
           security create-keychain -p "$password" "$keychain"
           security set-keychain-settings -lut 3600 "$keychain"
           security unlock-keychain -p "$password" "$keychain"

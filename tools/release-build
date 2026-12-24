@@ -78,14 +78,21 @@ XML
     -lapi-ms-win-core-synch-l1-2-0 -lbcrypt -lws2_32 -luser32
 }
 
-# finds_symbols SNAV: whether it finds the one symbol in a directory, in a terminal of its own
+# finds_symbols SNAV: whether it scans a directory with one symbol, in a terminal of its own, and quits cleanly
 finds_symbols() {
-  mkdir -p "$work/sample"
-  echo 'func Sample() {}' >"$work/sample/a.go"
-  # Escape quits, but is lost while snav starts.
-  while sleep 1 && printf '\033' 2>/dev/null; do :; done |
-    HOME="$work" script -q "$work/screen" "$1" --root "$work/sample" >/dev/null || true
-  grep -aq 'candidates 1 ' "$work/screen"
+  local home
+  # Its own home, so that it cannot show an index that another build saved.
+  home="$(mktemp -d "$work/home.XXXXXX")"
+  mkdir "$home/sample"
+  echo 'func Sample() {}' >"$home/sample/a.go"
+  # Escape quits, but is lost while snav starts. The loop ends in a broken pipe, so only the status of
+  # `script` counts, which is snav's. The alarm ends it if snav hangs.
+  (
+    set +o pipefail
+    while sleep 1 && printf '\033' 2>/dev/null; do :; done |
+      HOME="$home" perl -e 'alarm 60; exec @ARGV' script -q "$work/screen" "$1" --root "$home/sample" >/dev/null
+  ) || return 1
+  grep -aq 'done | candidates 1 ' "$work/screen"
 }
 
 for target in "$@"; do
