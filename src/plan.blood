@@ -1,0 +1,168 @@
+/// The work of a scan: which directories to list and files to search next, and in what order their
+/// results are listed, whatever order threads finish in.
+namespace snav
+
+/// What one thread does at a time. Directories are relative to the scan root, which is "".
+pub enum Work {
+    List { dir: str },
+    Search { dir: str, names: Vec<str>, is_config: bool },
+}
+
+pub struct Job {
+    pub part: u32,
+    pub work: Work,
+    /// For a listing, the nearest directory above that has ignore rules, as in `DirRules.parent`.
+    pub rules: Option<u32>,
+    /// For a listing, the directory's other part, for configuration.
+    pub config_part: u32,
+}
+
+/// A piece of the final list, which is all sources and then all configuration. A directory has one part
+/// in each half; when it is listed, its contents follow them.
+priv struct Part {
+    next: Option<u32>,
+    /// The next part that has a job to hand out or is still being listed. This goes by path, with
+    /// configuration next to the sources it was found with.
+    pending: Option<u32>,
+    /// Its job, until a thread takes it.
+    job: Option<Job>,
+    is_done: bool,
+    found: Option<Index>,
+}
+
+pub struct Plan {
+    priv parts: Vec<Part>,
+    /// The first part whose results are not passed on yet.
+    priv head: Option<u32>,
+    /// The first pending part. Jobs are handed out from here on: results wait for everything before them.
+    priv pending: Option<u32>,
+    /// Jobs not finished yet.
+    priv open: u64,
+    pub rules: Rules,
+    /// The parts that held candidates, in order.
+    pub order: Vec<u32>,
+}
+
+/// What a directory holds.
+pub struct Listing {
+    /// By path; sources and configuration between two directories are in either order.
+    pub works: Vec<Work>,
+    /// Rules of its own, for what is below it.
+    pub rules: Option<DirRules>,
+    pub unreadable: bool,
+}
+
+/// Files searched in one job.
+pub const JOB_FILES: u64 = 16
+
+pub fn Plan.new(move rules: Rules) -> Plan {
+    let nearest = rules.last()
+    let p = Plan { parts: [], head: .Some(0), pending: .Some(0), open: 0, rules, order: [] }
+    let _ = p.add(.None)
+    let _ = p.add(.Some(0))
+    p.offer(0, .List { dir: "" }, nearest, 1)
+    p
+}
+
+/// Puts a new part after `before`; answers its number.
+priv fn Plan.add(mut p: Plan, before: Option<u32>) -> u32 {
+    let at = p.parts.len().to_u32()
+    let next: Option<u32> = .None
+    if before is .Some(b) {
+        next = p.parts[b.to_u64()].next
+        p.parts[b.to_u64()].next = .Some(at)
+    }
+    p.parts.push(Part { next, pending: .None, job: .None, is_done: false, found: .None })
+    at
+}
+
+/// Makes `work` the job of `part`.
+priv fn Plan.offer(mut p: Plan, part: u32, move work: Work, rules: Option<u32>, config_part: u32) {
+    p.parts[part.to_u64()].job = .Some(Job { part, work, rules, config_part })
+    p.open += 1
+}
+
+/// Whether every job is finished.
+pub fn Plan.is_complete(p: Plan) -> bool { p.open == 0 }
+
+/// Puts `part` after `before` among the pending ones.
+priv fn Plan.queue(mut p: Plan, before: u32, part: u32) {
+    p.parts[part.to_u64()].pending = p.parts[before.to_u64()].pending
+    p.parts[before.to_u64()].pending = .Some(part)
+}
+
+pub fn Plan.take(mut p: Plan) -> Option<Job> {
+    let kept: Option<u32> = .None
+    while (match kept { .Some(k) => p.parts[k.to_u64()].pending, .None => p.pending }) is .Some(at) {
+        let i = at.to_u64()
+        let job = std.mem.take(mut p.parts[i].job)
+        // A directory keeps the place of its contents until they are known.
+        if job is .Some(Job { work: .List { .. }, .. }) || (job is .None && !p.parts[i].is_done) {
+            kept = .Some(at)
+        } else {
+            let after = p.parts[i].pending
+            if kept is .Some(k) { p.parts[k.to_u64()].pending = after } else { p.pending = after }
+        }
+        if job is .Some(_) { return job }
+    }
+    .None
+}
+
+/// Records what listing the directory of `part` and `config_part` found, which has the rules `above`.
+/// Answers how many jobs that adds.
+pub fn Plan.listed(mut p: Plan, part: u32, config_part: u32, above: Option<u32>, move listing: Listing) -> u64 {
+    let Listing { works, rules, .. } = move listing
+    let nearest = above
+    if move rules is .Some(own) {
+        p.rules.dirs.push(own)
+        nearest = p.rules.last()
+    }
+    let added = works.len()
+    let source = part
+    let config = config_part
+    let last = part
+    for work in move works {
+        match move work {
+            .List { dir } => {
+                source = p.add(.Some(source))
+                config = p.add(.Some(config))
+                p.offer(source, .List { dir }, nearest, config)
+                p.queue(last, source)
+                last = source
+            },
+            .Search { dir, names, is_config } => {
+                // Configuration is listed late but searched along with the sources next to it: there
+                // may be a lot in it.
+                let at = p.add(.Some(if is_config { config } else { source }))
+                if is_config { config = at } else { source = at }
+                p.offer(at, .Search { dir, names, is_config }, .None, 0)
+                p.queue(last, at)
+                last = at
+            },
+        }
+    }
+    p.parts[config_part.to_u64()].is_done = true
+    p.finish(part, .None)
+    added
+}
+
+/// Records what the files of `part` hold.
+pub fn Plan.finish(mut p: Plan, part: u32, move found: Option<Index>) {
+    p.parts[part.to_u64()].is_done = true
+    p.parts[part.to_u64()].found = found
+    p.open -= 1
+}
+
+/// The next results in the order of the list; `.None` when an earlier part is still being worked on.
+pub fn Plan.next_found(mut p: Plan) -> Option<Index> {
+    while p.head is .Some(at) {
+        let i = at.to_u64()
+        if !p.parts[i].is_done { return .None }
+        p.head = p.parts[i].next
+        if std.mem.take(mut p.parts[i].found) is .Some(index) {
+            p.order.push(at)
+            return .Some(index)
+        }
+    }
+    .None
+}

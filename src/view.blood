@@ -1,0 +1,134 @@
+/// Drawing the app as rows of text and escape codes.
+namespace snav
+
+priv const HELP: str = "up/down move  pgup/pgdn jump  tab preview  ctrl+space copy  enter open file  esc quit"
+
+/// Which glyphs the query matched.
+priv fn emphasis(gs: [Glyph], q: Query) -> Vec<bool> {
+    let out: Vec<bool> = std.Vec.filled(gs.len, false)
+    for i in fuzzy_positions(glyph_text(gs), q) { out[i] = true }
+    out
+}
+
+priv fn look_of(paint: Paint, selected: bool, matched: bool) -> Look {
+    let ink: Ink = match paint {
+        .Plain => .Text,
+        .Keyword => .Keyword,
+        .Type => .Type,
+        .Function => .Function,
+        .Text => .String,
+        .Number => .Number,
+        .Comment => .Comment,
+        .Operator => .Operator,
+    }
+    Look {
+        ink, background: if selected { .Some(.SelectionBackground) } else { .None },
+        bold: matched, underline: matched, faint: paint is .Operator,
+    }
+}
+
+/// `path:line:column` in `width` cells, shortening the directory before the file name.
+priv fn App.put_location(a: App, mut row: Row, at: Place, width: u64, selected: bool) {
+    let base = base_name(at.path).to_owned()
+    let tail = "$base:${at.line}:${at.column}"
+    let tail_width = std.text.str_width(tail)
+    let dir = if tail_width >= width { "" } else {
+        fit_text(at.path[..at.path.len() - base.len()].clone(), width - tail_width)
+    }
+    let gs = glyphs("$dir$tail", [])
+    fit(mut gs, width)
+    let matched = emphasis(gs, a.query)
+    let dir_end = glyphs(dir, []).len()
+    let base_end = dir_end + glyphs(base, []).len()
+    for i in 0..gs.len() {
+        let ink: Ink = if i < dir_end { .PathDir } else if i < base_end { .PathFile } else { .PathMeta }
+        row.put_glyph(a.theme, gs[i].c, Look {
+            ink, background: if selected { .Some(.SelectionBackground) } else { .None },
+            bold: matched[i], underline: matched[i],
+        })
+    }
+}
+
+priv fn App.query_row(mut a: App) -> Row {
+    let room = if a.width > 32 { a.width - 16 } else { 16 }
+    let look = Look { background: .Some(.InputBackground) }
+    let row = Row.new()
+    row.put(a.theme, " query> ", look)
+    let (from, to) = a.field.visible(room)
+    for i in from..to {
+        let at_cursor = i == a.field.cursor
+        row.put_glyph(a.theme, std.text.Char(a.field.chars[i]), if at_cursor { Look { ink: .Accent, reverse: true, ..look } } else { look })
+    }
+    if a.field.cursor >= to { row.put(a.theme, " ", Look { ink: .Accent, reverse: true, ..look }) }
+    row.pad_to(a.theme, std.num.min(a.width, room + 10), look)
+    row
+}
+
+priv fn App.status_row(a: App) -> Row {
+    let state = if a.scan_done { "done" } else { "scanning" }
+    let text = "$state | candidates ${a.index.items.len()} | visible ${a.count()}"
+    if !a.status.is_empty() { text.push(" | ${a.status}") }
+    let row = Row.new()
+    row.put(a.theme, fit_text(text, a.width), Look { ink: .Muted })
+    if !a.error.is_empty() && row.width + 6 < a.width {
+        row.put(a.theme, "  ", Look {})
+        row.put(a.theme, fit_text(a.error, a.width - row.width), Look { ink: .Error })
+    }
+    row
+}
+
+/// The whole screen, top to bottom.
+pub fn App.draw(mut a: App) -> Vec<Row> needs { std.sys.Fs } {
+    if a.width == 0 || a.height == 0 { return [] }
+    let (list_width, rows, preview_width) = a.layout()
+    let out: Vec<Row> = [a.query_row(), a.status_row()]
+
+    let shown = a.offset
+    while shown < a.offset + a.page() && shown < a.count() {
+        let .Some(at) = a.place(shown) else { break }
+        let selected = shown == a.cursor
+        let top = Row.new()
+        a.put_location(mut top, at, list_width, selected)
+        out.push(top)
+        if out.len() < rows + 2 {
+            let gs = a.candidate_glyphs(a.hit(shown).item.to_u64(), list_width)
+            let matched = emphasis(gs, a.query)
+            let bottom = Row.new()
+            for i in 0..gs.len() { bottom.put_glyph(a.theme, gs[i].c, look_of(gs[i].paint, selected, matched[i])) }
+            out.push(bottom)
+        }
+        shown += 1
+    }
+    if a.count() == 0 {
+        let row = Row.new()
+        row.put(a.theme, fit_text("no matches", list_width), Look { ink: .Muted })
+        out.push(row)
+    }
+    while out.len() < rows + 2 { out.push(Row.new()) }
+    if preview_width > 0 { a.draw_preview(mut out, list_width + 1, rows, preview_width) }
+
+    let help = Row.new()
+    help.put(a.theme, fit_text(HELP, a.width), Look { ink: .Muted })
+    out.push(help)
+    out
+}
+
+/// Adds the preview to the right of the list already in `out`, from column `left` on.
+priv fn App.draw_preview(mut a: App, mut out: Vec<Row>, left: u64, rows: u64, width: u64) needs { std.sys.Fs } {
+    let .Some(p) = a.preview(rows - 1, width - 7) else { return }
+    let header = Look { ink: .Header, bold: true }
+    out[2].pad_to(a.theme, left, Look {})
+    out[2].put(a.theme, fit_text("preview  ${p.path}", width), header)
+    if !p.problem.is_empty() && rows > 1 {
+        out[3].pad_to(a.theme, left, Look {})
+        out[3].put(a.theme, fit_text(p.problem, width), Look { ink: .Error })
+    }
+    for i in 0..p.lines.len() {
+        let number = p.first + i
+        out[3 + i].pad_to(a.theme, left, Look {})
+        let label = ""
+        std.text.push_pad_start(mut label, "$number", 6, std.text.Char(' '))
+        out[3 + i].put(a.theme, "$label ", Look { ink: .Dim })
+        for g in p.lines[i] { out[3 + i].put_glyph(a.theme, g.c, look_of(g.paint, number == p.selected, false)) }
+    }
+}

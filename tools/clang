@@ -1,0 +1,21 @@
+#!/bin/sh
+# The C compiler driver Blood links with (BLOOD_CC, set in mise.toml).
+#
+# The Clang that mise installs on Linux brings its own glibc, which lld cannot link against: this
+# points it at the system's instead. macOS links with Apple's own; programs for Intel Macs also get
+# `intel-stat.c`. Blood uses LTO only if this file is called `clang`.
+case "$(uname -s)" in
+  Darwin)
+    links=yes
+    intel=no
+    for arg in "$@"; do
+      case "$arg" in
+        -c | '-###') links=no ;; # Compiles, or asks which linker there is.
+        --target=x86_64-apple-*) intel=yes ;;
+      esac
+    done
+    if [ $links$intel = yesyes ]; then set -- "$@" "$(dirname "$0")/intel-stat.c"; fi
+    exec /usr/bin/clang "$@"
+    ;;
+  *) exec clang --no-default-config --gcc-toolchain=/usr "$@" ;;
+esac

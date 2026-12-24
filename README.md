@@ -30,7 +30,7 @@ Type a query, pick a result, and open the exact `file:line:col`.
 - Fuzzy-ranked results while you type
 - Syntax-highlighted preview before opening
 - Fast reopen with local cache
-- Works on macOS, Linux, and Windows
+- One small binary with no dependencies, for macOS, Linux and Windows
 
 ## Supported languages
 
@@ -60,15 +60,11 @@ Common config and markup files such as `.env`, `.ini`, `.properties`, `.tf`, `.h
 
 ## Install
 
-### 1) Install `ripgrep`
-
-`snav` requires `rg` on your `PATH`.
-
-### 2) Install `snav`
-
 ```bash
 curl -fsSL https://raw.githubusercontent.com/m7b-io/snav/main/install | bash
 ```
+
+It is written in [Blood](https://github.com/anomalyco/blood) and needs nothing else installed.
 
 Default install path: `/usr/local/bin`.
 
@@ -78,10 +74,12 @@ Update an existing install in place:
 snav update
 ```
 
+On Windows, install from Git Bash. `snav update` works from any shell.
+
 Optional local install path:
 
 ```bash
-SNAV_INSTALL_DIR="$HOME/.local/bin" curl -fsSL https://raw.githubusercontent.com/m7b-io/snav/main/install | bash
+curl -fsSL https://raw.githubusercontent.com/m7b-io/snav/main/install | SNAV_INSTALL_DIR="$HOME/.local/bin" bash
 ```
 
 By default, the installer auto-enforces signature verification when `cosign` is available.
@@ -89,7 +87,7 @@ By default, the installer auto-enforces signature verification when `cosign` is 
 Optional: enforce signature verification explicitly (requires `cosign`):
 
 ```bash
-SNAV_REQUIRE_SIGNATURE=1 curl -fsSL https://raw.githubusercontent.com/m7b-io/snav/main/install | bash
+curl -fsSL https://raw.githubusercontent.com/m7b-io/snav/main/install | SNAV_REQUIRE_SIGNATURE=1 bash
 ```
 
 ## Terminal usage
@@ -104,13 +102,14 @@ Keys:
 - `up/down` or `ctrl+p/ctrl+n`: move
 - `tab`: toggle preview
 - `enter`: open selected result
-- `ctrl+space`: copy `path:line:col`
+- `ctrl+space`: copy `path:line:col` (on Linux, with `wl-copy`, `xclip` or `xsel`)
 - `esc` or `ctrl+c`: quit
 
 ## Common flags
 
 - `--exclude-tests`: ignore common test files/directories
 - `--no-ignore`: include files ignored by `.gitignore`, `.ignore`, `.rgignore`
+- `--pattern '\bTODO\b'`: list lines matching a regular expression instead of symbols, in ripgrep's syntax
 - `--theme github`: set color theme
 - `--highlight-context synthetic`: use line-only highlighting
 - `--editor-cmd "code --goto {target}"`: custom open command

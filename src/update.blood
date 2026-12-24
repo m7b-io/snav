@@ -1,0 +1,163 @@
+/// `snav update`: puts the latest release where snav runs from. The published installer does it, except on
+/// Windows, where the `bash` that `PATH` leads to usually starts Linux.
+namespace snav
+
+priv const INSTALLER_URL: str = "https://raw.githubusercontent.com/m7b-io/snav/main/install"
+priv const REPOSITORY_URL: str = "https://github.com/m7b-io/snav"
+
+pub fn update_usage(program: str) -> str {
+    """
+    Usage of $program update:
+      $program update
+
+    Reinstall the latest snav release into the current executable directory.
+    The command runs the published install script with SNAV_VERSION=latest.
+    On Windows it downloads and checks the release itself.
+
+    """
+}
+
+/// The directory that holds `executable`, past any symbolic link to it.
+pub fn install_dir(executable: str) -> str needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(executable) ?? executable.clone()
+    parent_of(with_slashes(real))
+}
+
+/// Runs `argv` on the user's own terminal; fails unless it succeeds.
+priv fn run_attached(argv: Vec<str>, extra: [(str, str)]) needs { std.sys.Process, std.sys.Env } fails { Refusal } {
+    let program = argv[0].clone()
+    try {
+        let env = std.sys.Env.snapshot()
+        for e in extra { env = env.set(e.0, e.1)? }
+        let command = std.sys.argv_command(argv)
+        command.stdout = .Inherit
+        command.stderr = .Inherit
+        let entries: Vec<str> = []
+        for e in env.entries_bytes() { entries.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}") }
+        command.env = .Some(entries)
+        let status = std.sys.Process.run_status(command)?.status
+        if status != .Code(0) { fail Refusal { why: "$program failed" } }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { why: "cannot run $program: $kind" },
+        std.Malformed { .. } => fail Refusal { why: "cannot pass the environment to $program" },
+        _ => ?,
+    }
+}
+
+priv fn download(curl: str, url: str, to: str) needs { std.sys.Process, std.sys.Env } fails { Refusal } {
+    run_attached([curl.clone(), "--fail", "--show-error", "--silent", "--location", "--proto", "=https", "--tlsv1.2", url.clone(), "-o", to.clone()], [])?
+}
+
+/// Downloads the installer and runs it for `dir`.
+pub fn run_update(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refusal } {
+    let .Some(curl) = std.sys.which("curl", .BinaryOnly) else { fail Refusal { why: "curl is required to update" } }
+    let .Some(bash) = std.sys.which("bash", .BinaryOnly) else { fail Refusal { why: "bash is required to update" } }
+    let script = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "snav-install-${std.sys.Process.pid()}.sh")
+    // Creating it first refuses a file or link someone else left at that name.
+    try { std.sys.Fs.close(move std.sys.Fs.open(script, .CreateNew)?)? } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { why: "cannot create $script: $kind" },
+    }
+    defer { let _ = try std.sys.Fs.remove(script) }
+    download(curl, INSTALLER_URL, script)?
+    run_attached([bash, script.clone()], [("SNAV_INSTALL_DIR", dir.clone()), ("SNAV_VERSION", "latest")])?
+}
+
+/// A release's archive for one system, as `checksums.txt` lists it.
+@derive(Eq, Show)
+pub struct Listed { pub version: str, pub name: str, pub sha256: str }
+
+/// The Windows archive for `arch` in the text of a `checksums.txt`.
+pub fn listed_for_windows(checksums: str, arch: str) -> Option<Listed> {
+    for line in std.text.lines(checksums) {
+        let words = std.text.split_whitespace(line)
+        if words.len() != 2 || words[0].len() != 64 { continue }
+        let end = "_windows_$arch.zip"
+        let start = "snav_"
+        if words[1].len() <= start.len() + end.len() || !words[1].starts_with(start) || !words[1].ends_with(end) { continue }
+        let version = words[1][start.len()..words[1].len() - end.len()].clone()
+        let plain = true
+        for ch in version.chars() {
+            let c: u32 = ch
+            if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '.' || c == '-' || c == '+') { plain = false }
+        }
+        if plain { return .Some(Listed { version, name: words[1].clone(), sha256: std.text.ascii_lower_str(words[0]) }) }
+    }
+    .None
+}
+
+/// Checks that the release workflow signed `checksums` for `version`. `SNAV_REQUIRE_SIGNATURE` means what it
+/// does to the installer: `1` insists, `0` makes do without a signature, `auto` insists if `cosign` is there.
+priv fn check_signature(curl: str, checksums: str, version: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+    let found = std.sys.which("cosign", .BinaryOnly)
+    let setting = std.sys.Env.var_non_empty("SNAV_REQUIRE_SIGNATURE") ?? "auto"
+    if setting != "auto" && setting != "0" && setting != "1" {
+        fail Refusal { why: "invalid SNAV_REQUIRE_SIGNATURE: $setting (expected auto, 0, or 1)" }
+    }
+    let is_required = setting == "1" || setting == "auto" && found is .Some(_)
+    let .Some(cosign) = found else {
+        if is_required { fail Refusal { why: "cosign is required to check the signature" } }
+        std.sys.Stdio.eprintln("warning: cosign not found; skipping checksums signature verification")
+        return
+    }
+    let bundle = "$checksums.sigstore.json"
+    let fetched = try download(curl, "$REPOSITORY_URL/releases/download/v$version/checksums.txt.sigstore.json", bundle)
+    if fetched is .Err(_) {
+        if is_required { fail Refusal { why: "checksums signature not available for v$version" } }
+        std.sys.Stdio.eprintln("warning: checksums signature not available for v$version; continuing with unsigned checksum")
+        return
+    }
+    run_attached([
+        cosign, "verify-blob", "--bundle", bundle, "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
+        "--certificate-identity", "$REPOSITORY_URL/.github/workflows/release.yml@refs/tags/v$version", checksums.clone(),
+    ], [])?
+}
+
+/// Renames `exe` to `old` and `new` to `exe`, or leaves `exe` as it was. Windows lets a running program be
+/// renamed, but not replaced or removed, so `old` stays until the next update.
+pub fn swap_program(new: str, exe: str, old: str) needs { std.sys.Fs } fails { Refusal } {
+    let cleared = try std.sys.Fs.remove(old)
+    if cleared is .Err(e) && e.kind != .NotFound { fail Refusal { why: "cannot remove $old, is it still running? ${e.kind}" } }
+    let kept = try std.sys.Fs.rename(exe, old)
+    if kept is .Err(e) && e.kind != .NotFound { fail Refusal { why: "cannot rename $exe: ${e.kind}" } }
+    let placed = try std.sys.Fs.rename(new, exe)
+    if placed is .Err(e) {
+        if kept is .Ok(_) && (try std.sys.Fs.rename(old, exe)) is .Err(_) {
+            fail Refusal { why: "cannot write $exe: ${e.kind}. The previous program is now $old: rename it back to use it" }
+        }
+        fail Refusal { why: "cannot write $exe: ${e.kind}" }
+    }
+}
+
+/// Puts the latest release for `arch` at `dir`/snav.exe, with the `curl.exe` and `tar.exe` that Windows keeps in
+/// `system`. Answers its version.
+pub fn update_on_windows(dir: str, system: str, arch: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+    let curl = "$system/curl.exe"
+    // Beside the old program, so that the new one only has to be renamed.
+    let temp = "$dir/snav-update-${std.sys.Process.pid()}"
+    try { std.sys.Fs.create_dir(temp)? } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { why: "cannot write to $dir: $kind" },
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(temp) }
+    let checksums = "$temp/checksums.txt"
+    download(curl, "$REPOSITORY_URL/releases/latest/download/checksums.txt", checksums)?
+    try {
+        let .Some(listed) = listed_for_windows(std.sys.Fs.read_text(checksums)?, arch) else {
+            fail Refusal { why: "the latest release has no build for windows $arch" }
+        }
+        check_signature(curl, checksums, listed.version)?
+        let archive = "$temp/${listed.name}"
+        download(curl, "$REPOSITORY_URL/releases/download/v${listed.version}/${listed.name}", archive)?
+        if std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(archive)?)) != listed.sha256 {
+            fail Refusal { why: "checksum mismatch for ${listed.name}" }
+        }
+        run_attached(["$system/tar.exe", "-xf", archive.clone(), "-C", temp.clone(), "snav.exe"], [])?
+        let new = "$temp/snav.exe"
+        if std.sys.Fs.lstat(new)?.len == 0 { fail Refusal { why: "the program in ${listed.name} is empty" } }
+        swap_program(new, "$dir/snav.exe", "$dir/snav.exe.old")?
+        listed.version
+    } catch {
+        std.sys.IoError { kind, path } => fail Refusal { why: "$path: $kind" },
+        std.Malformed { .. } => fail Refusal { why: "the release's checksums are not text" },
+        _ => ?,
+    }
+}

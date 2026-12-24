@@ -1,0 +1,137 @@
+/// Which language a file is written in, and which files a scan looks at.
+namespace snav
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Lang {
+    Plain,
+    Go,
+    Rust,
+    Zig,
+    CSharp,
+    Java,
+    Kotlin,
+    Php,
+    Ruby,
+    Python,
+    JavaScript,
+    TypeScript,
+    Tsx,
+    Swift,
+    Yaml,
+    Toml,
+    Json,
+    Bash,
+    C,
+    Cpp,
+}
+
+/// Every language with highlighting, under the name the README lists it by.
+pub const LANG_NAMES: [(Lang, str); 19] = [
+    (.Go, "Go"), (.Rust, "Rust"), (.Zig, "Zig"), (.CSharp, "C#"), (.Java, "Java"),
+    (.Kotlin, "Kotlin"), (.Php, "PHP"), (.Ruby, "Ruby"), (.Python, "Python"),
+    (.JavaScript, "JavaScript"), (.TypeScript, "TypeScript"), (.Tsx, "TSX"), (.Swift, "Swift"),
+    (.Bash, "Bash"), (.C, "C"), (.Cpp, "C++"), (.Json, "JSON"), (.Yaml, "YAML"), (.Toml, "TOML"),
+]
+
+/// What a default scan reads a file for: declarations, configuration keys, or not at all.
+@derive(Copy, Eq, Show)
+pub enum Content {
+    Declarations,
+    Config,
+    Neither,
+}
+
+priv const SOURCE_EXTENSIONS: [(str, Lang); 41] = [
+    ("c", .C), ("h", .C), ("cc", .Cpp), ("cpp", .Cpp), ("cxx", .Cpp), ("hh", .Cpp), ("hpp", .Cpp),
+    ("hxx", .Cpp), ("inc", .Plain), ("def", .Plain), ("td", .Plain), ("go", .Go), ("rs", .Rust),
+    ("zig", .Zig), ("py", .Python), ("js", .JavaScript), ("jsx", .JavaScript), ("mjs", .JavaScript),
+    ("cjs", .JavaScript), ("ts", .TypeScript), ("tsx", .Tsx), ("cs", .CSharp), ("csx", .CSharp),
+    ("java", .Java), ("kt", .Kotlin), ("kts", .Kotlin), ("swift", .Swift), ("php", .Php),
+    ("php4", .Php), ("php5", .Php), ("phtml", .Php), ("rb", .Ruby), ("sh", .Bash), ("bash", .Bash),
+    ("zsh", .Bash), ("json", .Json), ("jsonc", .Json), ("json5", .Json), ("yaml", .Yaml),
+    ("yml", .Yaml), ("toml", .Toml),
+]
+
+/// Configuration formats without highlighting of their own.
+priv const PLAIN_CONFIG_EXTENSIONS: [str; 15] = [
+    "ini", "properties", "conf", "cfg", "cnf", "tf", "hcl", "tfvars", "xml", "plist", "csproj",
+    "props", "targets", "config", "envrc",
+]
+
+/// Files known by their whole name.
+priv const NAMED_FILES: [(str, Lang, Content); 7] = [
+    (".bashrc", .Bash, .Declarations), (".zshrc", .Bash, .Declarations),
+    ("Gemfile", .Ruby, .Declarations), ("Rakefile", .Ruby, .Declarations),
+    (".irbrc", .Ruby, .Declarations), ("go.mod", .Go, .Neither), (".env", .Plain, .Config),
+]
+
+/// The last component of a `/`-separated path.
+pub fn base_name(path: str) -> view str {
+    let b: [u8] = path
+    let at = match std.bytes.rfind_byte(b, '/') { .Some(i) => i + 1, .None => 0 }
+    path[at..]
+}
+
+/// `name` from its last dot on, dot included; empty when it has none.
+pub fn dot_extension(name: str) -> view str {
+    let b: [u8] = name
+    let at = std.bytes.rfind_byte(b, '.') ?? name.len()
+    name[at..]
+}
+
+pub fn Lang.detect(path: str) -> Lang {
+    let base: view str = base_name(path)
+    for named in NAMED_FILES {
+        if named.0 == base { return named.1 }
+    }
+    let dotted: view str = dot_extension(base)
+    if dotted.len() < 2 { return .Plain }
+    let ext = std.text.ascii_lower_str(dotted[1..].clone())
+    for known in SOURCE_EXTENSIONS {
+        if known.0 == ext { return known.1 }
+    }
+    .Plain
+}
+
+/// `Lang.detect`, falling back to the interpreter a script's first line names.
+pub fn Lang.detect_script(path: str, first_line: str) -> Lang {
+    let known = Lang.detect(path)
+    if known != .Plain || !first_line.starts_with("#!") { return known }
+    let line = std.text.ascii_lower_str(first_line)
+    if line.contains("ruby") {
+        .Ruby
+    } else if line.contains("php") {
+        .Php
+    } else if line.contains("python") {
+        .Python
+    } else if line.contains("sh") {
+        .Bash
+    } else if line.contains("node") {
+        .JavaScript
+    } else {
+        .Plain
+    }
+}
+
+/// What a default scan reads the file called `base` for. Extensions are case-sensitive here.
+pub fn Content.of(base: str) -> Content {
+    for named in NAMED_FILES {
+        if named.0 == base { return named.2 }
+    }
+    if base.starts_with(".env.") { return .Config }
+    let dotted: view str = dot_extension(base)
+    if dotted.len() < 2 { return .Neither }
+    let ext: view str = dotted[1..]
+    for known in SOURCE_EXTENSIONS {
+        if known.0 == ext {
+            return match known.1 {
+                .Json | .Yaml | .Toml => .Config,
+                _ => .Declarations,
+            }
+        }
+    }
+    for config in PLAIN_CONFIG_EXTENSIONS {
+        if config == ext { return .Config }
+    }
+    .Neither
+}

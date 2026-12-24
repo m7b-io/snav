@@ -1,0 +1,422 @@
+/// `.gitignore` rules: parsing them, matching paths, and combining every file that applies to a
+/// directory. Precedence follows ripgrep: `.rgignore`, `.ignore`, `.gitignore`,
+/// `.git/info/exclude`, then the user's global excludes; within a source the nearest directory
+/// wins, and within a file the last matching line does.
+namespace snav
+
+@derive(Copy)
+priv enum GlobStep {
+    Byte { b: u8 },
+    /// `?`
+    Any,
+    /// `*`: any run without a `/`.
+    Star,
+    /// `**/`: any number of whole directories.
+    Dirs,
+    Class { low: u64, high: u64, negated: bool },
+}
+
+/// Most rules are a bare name or `*.ext`; those skip the glob matcher.
+priv enum RuleShape {
+    Name { name: Vec<u8> },
+    Suffix { suffix: Vec<u8> },
+    Glob { steps: Vec<GlobStep> },
+}
+
+priv struct Rule {
+    shape: RuleShape,
+    /// A `!` rule: it re-includes what an earlier one ignored.
+    keeps: bool,
+    dirs_only: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Ignore, Keep }
+
+@derive(Default)
+pub struct RuleSet { priv rules: Vec<Rule> }
+
+/// Past the character at `at`, or the whole escape or class that begins there.
+priv fn glob_token_end(glob: [u8], at: u64) -> u64 {
+    if glob[at] == '\\' { return std.num.min(at + 2, glob.len) }
+    if glob[at] != '[' { return at + 1 }
+    let from = at + 1
+    if from < glob.len && (glob[from] == '!' || glob[from] == '^') { from += 1 }
+    // A `]` that comes first stands for itself.
+    let end = std.bytes.find_byte(glob, std.num.min(from + 1, glob.len), glob.len, ']')
+    if end == glob.len { at + 1 } else { end + 1 }
+}
+
+/// Splits the first `{a,b}` of `glob` into one glob per alternative, and those again. Alternatives may
+/// hold braces of their own.
+priv fn expand_braces(glob: str, mut out: Vec<str>) {
+    let b: [u8] = glob
+    let open: u64 = 0
+    while open < b.len && b[open] != '{' { open = glob_token_end(b, open) }
+    // Where each alternative begins, and one past where the last ends.
+    let starts: Vec<u64> = [open + 1]
+    let depth: u64 = 0
+    let close = open
+    while close < b.len {
+        if b[close] == '{' { depth += 1 }
+        if b[close] == '}' { depth -= 1 }
+        if depth == 0 { break }
+        if b[close] == ',' && depth == 1 { starts.push(close + 1) }
+        close = glob_token_end(b, close)
+    }
+    if close == b.len || out.len() > 64 {
+        out.push(glob.clone())
+        return
+    }
+    starts.push(close + 1)
+    for i in 0..starts.len() - 1 {
+        let one = "${glob[..open]}${glob[starts[i]..starts[i + 1] - 1]}${glob[close + 1..]}"
+        expand_braces(one, mut out)
+    }
+}
+
+/// The steps of `glob`, or `.None` when a class is malformed.
+priv fn parse_glob(glob: [u8]) -> Option<Vec<GlobStep>> {
+    let steps: Vec<GlobStep> = []
+    let i: u64 = 0
+    while i < glob.len {
+        let b = glob[i]
+        let at_start = i == 0 || glob[i - 1] == '/'
+        if b == '*' && at_start && std.bytes.starts_with(glob[i..], "**/") {
+            steps.push(.Dirs)
+            i += 3
+        } else if b == '*' && at_start && i + 2 == glob.len && glob[i + 1] == '*' {
+            steps.push(.Dirs)
+            steps.push(.Star)
+            i += 2
+        } else if b == '*' {
+            steps.push(.Star)
+            while i < glob.len && glob[i] == '*' { i += 1 }
+        } else if b == '?' {
+            steps.push(.Any)
+            i += 1
+        } else if b == '[' {
+            let (class, next) = parse_glob_class(glob, i + 1)?
+            steps.push(class)
+            i = next
+        } else {
+            if b == '\\' && i + 1 < glob.len { i += 1 }
+            steps.push(.Byte(glob[i]))
+            i += 1
+        }
+    }
+    .Some(steps)
+}
+
+priv fn parse_glob_class(glob: [u8], from: u64) -> Option<(GlobStep, u64)> {
+    let i = from
+    let negated = i < glob.len && (glob[i] == '!' || glob[i] == '^')
+    if negated { i += 1 }
+    let low: u64 = 0
+    let high: u64 = 0
+    let first = true
+    while i < glob.len && (first || glob[i] != ']') {
+        first = false
+        if glob[i] == '\\' && i + 1 < glob.len { i += 1 }
+        let lo = glob[i]
+        let hi = lo
+        if i + 2 < glob.len && glob[i + 1] == '-' && glob[i + 2] != ']' {
+            hi = glob[i + 2]
+            i += 2
+        }
+        if hi < lo { return .None }
+        for c in lo.to_u64()..=hi.to_u64() {
+            if c < 64 { low |= 1u64 << c } else if c < 128 { high |= 1u64 << (c - 64) }
+        }
+        i += 1
+    }
+    if i >= glob.len { return .None }
+    .Some((.Class { low, high, negated }, i + 1))
+}
+
+@inline
+priv fn GlobStep.reads(s: GlobStep, b: u8) -> bool {
+    match s {
+        .Byte(want) => b == want,
+        .Any => b != '/',
+        .Class { low, high, negated } => {
+            let hit = if b < 64 { ((low >> b) & 1) == 1 } else if b < 128 { ((high >> (b - 64)) & 1) == 1 } else { false }
+            b != '/' && hit != negated
+        },
+        .Star | .Dirs => false,
+    }
+}
+
+/// Whether `steps` covers all of `path`. Remembering only the latest `*` and `**/` is enough: once
+/// a later one is reached, the text before it never needs to be split differently.
+priv fn glob_matches(steps: [GlobStep], path: [u8]) -> bool {
+    let step: u64 = 0
+    let at: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    let dirs: Option<(u64, u64)> = .None
+    loop {
+        if step < steps.len {
+            if steps[step] is .Star {
+                step += 1
+                star = .Some((step, at))
+                continue
+            }
+            if steps[step] is .Dirs {
+                step += 1
+                star = .None
+                dirs = .Some((step, at))
+                continue
+            }
+            if at < path.len && steps[step].reads(path[at]) {
+                step += 1
+                at += 1
+                continue
+            }
+        } else if at == path.len {
+            return true
+        }
+        if star is .Some(s) && s.1 < path.len && path[s.1] != '/' {
+            star = .Some((s.0, s.1 + 1))
+            step = s.0
+            at = s.1 + 1
+            continue
+        }
+        let .Some(d) = dirs else { return false }
+        let slash = std.bytes.find_byte(path, d.1, path.len, '/')
+        if slash == path.len { return false }
+        dirs = .Some((d.0, slash + 1))
+        star = .None
+        step = d.0
+        at = slash + 1
+    }
+}
+
+priv fn is_literal(glob: [u8]) -> bool {
+    for b in glob {
+        if b == '*' || b == '?' || b == '[' || b == '\\' || b == '/' { return false }
+    }
+    true
+}
+
+/// Adds one line of an ignore file.
+priv fn RuleSet.add_line(mut set: RuleSet, source: str) {
+    let line = source.clone()
+    if line.starts_with("#") { return }
+    if !line.ends_with("\\ ") { line = line.trim_end() }
+    let keeps = line.starts_with("!")
+    let escaped = line.starts_with("\\!") || line.starts_with("\\#")
+    if keeps || escaped { line = line[1..].clone() }
+    let anchored = line.starts_with("/")
+    if anchored && !escaped { line = line[1..].clone() }
+    let dirs_only = line.ends_with("/")
+    if dirs_only { line = line[..line.len() - 1].clone() }
+    if line.is_empty() { return }
+
+    let globs: Vec<str> = []
+    expand_braces(line, mut globs)
+    for g in globs {
+        let glob: [u8] = g
+        let any_depth = !anchored && std.bytes.find_byte(glob, 0, glob.len, '/') == glob.len
+        if any_depth && is_literal(glob) {
+            set.rules.push(Rule { shape: .Name(glob.to_vec()), keeps, dirs_only })
+            continue
+        }
+        if any_depth && glob[0] == '*' && is_literal(glob[1..]) {
+            set.rules.push(Rule { shape: .Suffix(glob[1..].to_vec()), keeps, dirs_only })
+            continue
+        }
+        let full = if any_depth && !g.starts_with("**/") { "**/$g" } else if g.ends_with("/**") { "$g/*" } else { g.clone() }
+        if parse_glob(full) is .Some(steps) { set.rules.push(Rule { shape: .Glob(steps), keeps, dirs_only }) }
+    }
+}
+
+pub fn RuleSet.parse(source: [u8]) -> RuleSet {
+    let set = RuleSet { rules: [] }
+    let text = std.text.from_utf8_lossy(source)
+    let body = if text.starts_with("\u{feff}") { text[3..].clone() } else { text }
+    for line in body.lines() { set.add_line(line) }
+    set
+}
+
+/// What the rules say about `path`, relative to the directory they came from.
+pub fn RuleSet.verdict(set: RuleSet, path: [u8], is_dir: bool) -> Option<Verdict> {
+    let name = path[match std.bytes.rfind_byte(path, '/') { .Some(i) => i + 1, .None => 0 }..]
+    let i = set.rules.len()
+    while i > 0 {
+        i -= 1
+        let rule = set.rules[i]
+        if rule.dirs_only && !is_dir { continue }
+        let hit = match rule.shape {
+            .Name(want) => name.eq(want.view_of()),
+            .Suffix(suffix) => std.bytes.ends_with(name, suffix),
+            .Glob(steps) => glob_matches(steps.view_of(), path),
+        }
+        if hit { return .Some(if rule.keeps { .Keep } else { .Ignore }) }
+    }
+    .None
+}
+
+/// The rules one directory adds, linked to those of the directories above it.
+pub struct DirRules {
+    /// The next directory up that adds rules, as a position in `Rules.dirs`.
+    parent: Option<u32>,
+    /// How much of an absolute path is this directory, its trailing `/` included.
+    prefix: u64,
+    rgignore: RuleSet,
+    ignore: RuleSet,
+    gitignore: RuleSet,
+    exclude: RuleSet,
+    is_repo: bool,
+    /// Whether this directory or one above it is a repository; Git's rules count only then.
+    in_repo: bool,
+}
+
+pub struct Rules {
+    pub dirs: Vec<DirRules>,
+    /// `core.excludesFile`, matched relative to the scan root.
+    priv global: RuleSet,
+    priv root_prefix: u64,
+}
+
+priv fn read_rules(path: str) -> RuleSet needs { std.sys.Fs } { RuleSet.parse(read_optional(path)) }
+
+/// The Git directory that holds `info/exclude`, following a worktree's `.git` file.
+priv fn git_common_dir(dir: str) -> str needs { std.sys.Fs } {
+    let dot_git = std.path.join(dir, ".git")
+    let pointer = std.text.from_utf8_lossy(read_optional(dot_git))
+    if !pointer.starts_with("gitdir:") { return dot_git }
+    let target = with_slashes(pointer[7..].clone().trim())
+    let git_dir = if is_absolute(target) { target } else { std.path.join(dir, target) }
+    let common = with_slashes(std.text.from_utf8_lossy(read_optional(std.path.join(git_dir, "commondir"))).trim())
+    if common.is_empty() { git_dir } else if is_absolute(common) { common } else { std.path.join(git_dir, common) }
+}
+
+/// Reads the ignore files `names` lists in `dir`; `.None` when they add nothing.
+pub fn DirRules.read(dir: str, names: DotFiles, parent: Option<u32>, parent_in_repo: bool) -> Option<DirRules> needs { std.sys.Fs } {
+    if !(names.rgignore || names.ignore || names.gitignore || names.repo) { return .None }
+    let none = RuleSet { rules: [] }
+    .Some(DirRules {
+        parent,
+        prefix: if dir.ends_with("/") { dir.len() } else { dir.len() + 1 },
+        rgignore: if names.rgignore { read_rules(std.path.join(dir, ".rgignore")) } else { none.clone() },
+        ignore: if names.ignore { read_rules(std.path.join(dir, ".ignore")) } else { none.clone() },
+        gitignore: if names.gitignore { read_rules(std.path.join(dir, ".gitignore")) } else { none.clone() },
+        exclude: if names.repo { read_rules(std.path.join(git_common_dir(dir), "info/exclude")) } else { none },
+        is_repo: names.repo,
+        in_repo: names.repo || parent_in_repo,
+    })
+}
+
+/// Which files that affect ignoring a directory holds.
+@derive(Copy, Default)
+pub struct DotFiles {
+    pub rgignore: bool,
+    pub ignore: bool,
+    pub gitignore: bool,
+    pub repo: bool,
+}
+
+pub fn DotFiles.note(mut d: DotFiles, name: str) {
+    match name {
+        ".rgignore" => d.rgignore = true,
+        ".ignore" => d.ignore = true,
+        ".gitignore" => d.gitignore = true,
+        ".git" | ".jj" => d.repo = true,
+        _ => (),
+    }
+}
+
+priv fn DotFiles.probe(dir: str) -> DotFiles needs { std.sys.Fs } {
+    let found = DotFiles.default()
+    for name in [".rgignore", ".ignore", ".gitignore", ".git", ".jj"] {
+        if std.sys.Fs.exists(std.path.join(dir, name)) ?? false { found.note(name) }
+    }
+    found
+}
+
+/// The path `core.excludesFile` names in the Git configuration `text`.
+priv fn excludes_file_in(text: str, home: str) -> Option<str> {
+    let in_core = false
+    let found: Option<str> = .None
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            in_core = std.text.eq_ignore_ascii_case(line, "[core]")
+        } else if in_core {
+            let eq = line.find("=") ?? continue
+            if std.text.eq_ignore_ascii_case(line[..eq].clone().trim(), "excludesfile") {
+                let value = line[eq + 1..].clone().trim().replace("\"", "")
+                found = .Some(if value.starts_with("~/") { std.path.join(home, value[2..].clone()) } else { value })
+            }
+        }
+    }
+    found
+}
+
+priv fn global_rules(user: UserPaths) -> RuleSet needs { std.sys.Fs } {
+    for path in [std.path.join(user.home, ".gitconfig"), std.path.join(user.config, "git/config")] {
+        let text = std.text.from_utf8_lossy(read_optional(path))
+        if excludes_file_in(text, user.home) is .Some(file) { return read_rules(file) }
+    }
+    read_rules(std.path.join(user.config, "git/ignore"))
+}
+
+/// The rules that apply above and outside `root`, an absolute path.
+pub fn Rules.above(root: str, user: UserPaths) -> Rules needs { std.sys.Fs } {
+    let rules = Rules { dirs: [], global: global_rules(user), root_prefix: if root.ends_with("/") { root.len() } else { root.len() + 1 } }
+    let bytes: [u8] = root
+    for i in 0..bytes.len {
+        if bytes[i] != '/' || i + 1 == bytes.len { continue }
+        let dir = root[..(if i == 0 || bytes[i - 1] == ':' { i + 1 } else { i })].clone()
+        let last = rules.last()
+        let in_repo = rules.in_repo(last)
+        if DirRules.read(dir, DotFiles.probe(dir), last, in_repo) is .Some(d) { rules.dirs.push(d) }
+    }
+    rules
+}
+
+pub fn Rules.last(r: Rules) -> Option<u32> { if r.dirs.is_empty() { .None } else { .Some((r.dirs.len() - 1).to_u32()) } }
+
+pub fn Rules.in_repo(r: Rules, at: Option<u32>) -> bool {
+    match at { .Some(i) => r.dirs[i.to_u64()].in_repo, .None => false }
+}
+
+/// The answers gathered so far for one path, one per kind of source.
+@derive(Copy)
+priv struct Answers {
+    rgignore: Option<Verdict> = .None,
+    ignore: Option<Verdict> = .None,
+    gitignore: Option<Verdict> = .None,
+    exclude: Option<Verdict> = .None,
+    /// A repository starts at or below here, so Git's rules from further up do not count.
+    left_repo: bool = false,
+}
+
+priv fn Answers.ask(mut a: Answers, d: DirRules, in_repo: bool, path: [u8], is_dir: bool) {
+    let rel = path[d.prefix..]
+    if a.rgignore is .None { a.rgignore = d.rgignore.verdict(rel, is_dir) }
+    if a.ignore is .None { a.ignore = d.ignore.verdict(rel, is_dir) }
+    if in_repo && !a.left_repo {
+        if a.gitignore is .None { a.gitignore = d.gitignore.verdict(rel, is_dir) }
+        if a.exclude is .None { a.exclude = d.exclude.verdict(rel, is_dir) }
+    }
+    if d.is_repo { a.left_repo = true }
+}
+
+/// What every applicable rule says about the absolute `path`. `own` holds the rules of the
+/// directory being listed, not yet part of `r`; `at` is the nearest one that is.
+pub fn Rules.verdict(r: Rules, own: Option<DirRules>, at: Option<u32>, path: [u8], is_dir: bool) -> Option<Verdict> {
+    let in_repo = match own { .Some(d) => d.in_repo, .None => r.in_repo(at) }
+    let a = Answers {}
+    if own is .Some(d) { a.ask(d, in_repo, path, is_dir) }
+    let next = at
+    while next is .Some(i) {
+        let d = r.dirs[i.to_u64()]
+        a.ask(d, in_repo, path, is_dir)
+        next = d.parent
+    }
+    for answer in [a.rgignore, a.ignore, a.gitignore, a.exclude] {
+        if answer is .Some(_) { return answer }
+    }
+    if in_repo { r.global.verdict(path[r.root_prefix..], is_dir) } else { .None }
+}

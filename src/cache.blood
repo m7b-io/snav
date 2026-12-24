@@ -1,0 +1,337 @@
+/// The last scan, kept on disk so the next start shows results before scanning again.
+///
+/// The file is a magic number, the packed `ScanConfig` with its length in front, packed `Index` blocks
+/// in the order threads finished them, a table of where each block is in the order of the list, and
+/// the `Footer`. Checksums cover it all: opening the wrong place because of a damaged cache would be
+/// worse than having none.
+namespace snav
+
+/// Bump the digit whenever a packed type changes shape.
+priv const CACHE_MAGIC: [u8; 8] = b"snavidx2"
+
+priv fn unpack_index(bytes: [u8]) -> Option<Index> {
+    try {
+        let r = bind.reader_with_limit(bytes, bytes.len)?
+        let index: Index = bind.Pack.unpack(bytes, mut r)?
+        bind.finished(bytes, r)?
+        if index.is_sound() { .Some(index) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+        bind.TooLarge { .. } => .None,
+    }
+}
+
+priv fn pack_config(config: ScanConfig) -> Vec<u8> {
+    let out = std.buf.new<u8>()
+    config.pack(mut out)
+    bind.derive.vec_from_buf(move out)
+}
+
+/// The end of the file: where the table begins and how much there is of everything.
+@derive(Copy)
+priv struct Footer { table: u64, blocks: u64, files: u64, items: u64 }
+
+/// The footer, and the checksum of the table and the footer, seeded with that of the head.
+priv const FOOTER_BYTES: u64 = 40
+/// One table entry: a block's offset, length and checksum.
+priv const ENTRY_BYTES: u64 = 24
+/// Pieces a cache is loaded in. The first is only this many blocks, to have something to show at once.
+priv const CACHE_PIECES: u64 = 64
+priv const FIRST_BLOCKS: u64 = 32
+/// Age at which a file another scan was writing counts as abandoned. If that scan is only paused, it
+/// just saves no cache.
+priv const ABANDONED_NS: i64 = 600_000_000_000
+/// Blocks gather in memory until there are about this many bytes to write.
+priv const WRITE_BYTES: u64 = 262_144
+
+/// Where the block of one part of a scan is.
+@derive(Copy)
+priv struct SavedPart { part: u32, at: u64, len: u64, sum: u64, files: u64, items: u64 }
+
+/// What one thread has saved.
+pub struct SavedParts {
+    priv parts: Vec<SavedPart>,
+    /// Packed blocks not written yet, and how many of `parts` are written.
+    priv waiting: buf<u8>,
+    priv written: u64,
+}
+
+pub fn SavedParts.new() -> SavedParts { SavedParts { parts: [], waiting: std.buf.new<u8>(), written: 0 } }
+
+/// Writes a cache file while a scan runs, from several threads. The cache only saves time, so when
+/// writing fails there is just none.
+pub struct CacheWriter {
+    /// `.None` when no cache is wanted or it cannot be created.
+    priv fd: Option<std.os.BorrowedFd>,
+    /// The checksum of what comes before the blocks.
+    priv head_sum: u64,
+    /// Where the next write goes.
+    priv end: std.sync.Atomic<u64>,
+    priv failed: std.sync.Atomic<bool>,
+}
+
+/// What comes before the blocks of a cache for `config`.
+priv fn head_for(config: ScanConfig) -> std.bytes.Bytes {
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(CACHE_MAGIC)
+    let packed = pack_config(config)
+    head.push_u64_le(packed.len())
+    head.push_bytes(packed)
+    head
+}
+
+/// Creates the file that will replace the cache at `path`, with what comes before the blocks.
+pub fn create_cache(path: str, config: ScanConfig) -> Option<std.sys.AtomicFile> needs { std.sys.Fs } {
+    let head = head_for(config)
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        // It holds lines of source and configuration, so it is for this user only.
+        let file = std.sys.AtomicFile.create(path, 0o600)?
+        let written = try file.write_all(head)
+        if written is .Err(_) {
+            file.abort()
+            return .None
+        }
+        remove_abandoned(path, file.temp_path().display_safe())
+        .Some(file)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Whether `name` is what `std.sys.AtomicFile` calls a file that is to replace `target`.
+priv fn is_staged(name: str, target: str) -> bool {
+    let prefix = ".$target.blood-tmp-"
+    if !name.starts_with(prefix) { return false }
+    let numbers = name[prefix.len()..].clone().split("-")
+    for n in numbers {
+        if n.is_empty() { return false }
+        for c in n.chars() { if c < '0' || c > '9' { return false } }
+    }
+    numbers.len() == 2
+}
+
+/// Removes what scans that were killed left beside the cache at `path`: files like `own`, the one this
+/// scan writes, but untouched for `ABANDONED_NS`.
+priv fn remove_abandoned(path: str, own: str) needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? "/"
+    let target = base_name(path).to_owned()
+    let .Ok(newest) = try std.sys.Fs.stat(own) else { return }
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !is_staged(e.name, target) { continue }
+        let file = std.path.join(dir, e.name)
+        if (try std.sys.Fs.stat(file)) is .Ok(st) && newest.modified.ns - st.modified.ns > ABANDONED_NS { let _ = std.sys.Fs.remove(file) ?? () }
+    }
+}
+
+/// A writer to the file `fd` from `create_cache`.
+pub fn CacheWriter.new(fd: Option<std.os.BorrowedFd>, config: ScanConfig) -> CacheWriter {
+    let head = head_for(config)
+    CacheWriter { fd, head_sum: std.hash.xxh64(head, 0), end: std.sync.Atomic.new(head.len()), failed: std.sync.Atomic.new(false) }
+}
+
+/// Saves `index`, what `part` of the scan found.
+pub fn CacheWriter.add(w: CacheWriter, mut saved: SavedParts, part: u32, index: Index) needs { std.os.Libc } {
+    if w.fd is .None { return }
+    let at = std.buf.len(saved.waiting)
+    index.pack(mut saved.waiting)
+    let len = std.buf.len(saved.waiting) - at
+    let sum = std.hash.xxh64(std.buf.view_of(saved.waiting)[at..], 0)
+    saved.parts.push(SavedPart { part, at, len, sum, files: index.files.len(), items: index.items.len() })
+    if at + len >= WRITE_BYTES { w.flush(mut saved) }
+}
+
+/// Writes what is waiting.
+pub fn CacheWriter.flush(w: CacheWriter, mut saved: SavedParts) needs { std.os.Libc } {
+    let bytes = std.buf.view_of(saved.waiting)
+    let base = w.end.fetch_add(bytes.len, .Relaxed)
+    w.write_at(bytes, base)
+    for i in saved.written..saved.parts.len() { saved.parts[i].at += base }
+    saved.written = saved.parts.len()
+    std.buf.clear(mut saved.waiting)
+}
+
+priv fn CacheWriter.write_at(w: CacheWriter, bytes: [u8], at: u64) needs { std.os.Libc } {
+    let .Some(fd) = w.fd else { return }
+    let done: u64 = 0
+    while done < bytes.len && !w.failed.load(.Relaxed) {
+        let n = fd.pwrite(bytes[done..], at + done) ?? 0
+        if n == 0 { w.failed.store(true, .Relaxed) }
+        done += n
+    }
+}
+
+/// Completes the file with the parts in the order of `order`; answers whether all of it is written.
+pub fn CacheWriter.finish(w: CacheWriter, saved: [SavedParts], order: [u32]) -> bool needs { std.os.Libc } {
+    let places: Map<u32, SavedPart> = Map.new()
+    for s in saved { for p in s.parts { let _ = places.insert(p.part, p) } }
+    let tail = std.bytes.Bytes.new()
+    let footer = Footer { table: w.end.load(.Relaxed), blocks: order.len, files: 0, items: 0 }
+    for part in order {
+        let .Some(p) = places.get_view(part) else { return false }
+        tail.push_u64_le(p.at)
+        tail.push_u64_le(p.len)
+        tail.push_u64_le(p.sum)
+        footer.files += p.files
+        footer.items += p.items
+    }
+    for n in [footer.table, footer.blocks, footer.files, footer.items] { tail.push_u64_le(n) }
+    let sum = std.hash.xxh64(tail, w.head_sum)
+    tail.push_u64_le(sum)
+    w.write_at(tail, footer.table)
+    !w.failed.load(.Relaxed)
+}
+
+/// Reads exactly `len` bytes at `at`, replacing what is in `into`.
+priv fn read_exactly(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    into.clear()
+    into.reserve(len)
+    while into.len() < len {
+        let n = std.sys.Fs.read_at(fd, at + into.len(), len - into.len(), mut into) ?? 0
+        if n == 0 { return false }
+    }
+    true
+}
+
+/// Sends the index the cache at `path` holds for `config` to `out`, piece by piece in the order of the
+/// list, then `CacheLoaded`. When the cache is missing or for another scan, that is all. When it turns
+/// out to be damaged, `CacheRefused` comes instead and takes back what was sent.
+pub fn load_cache(
+    path: str, config: ScanConfig, stop: std.sync.Atomic<bool>, out: std.sync.Channel<ScanEvent>,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let is_whole = send_pieces(path, config, stop, out)
+    let _ = out.send(if is_whole { .CacheLoaded } else { .CacheRefused })
+}
+
+/// Sends the pieces for `load_cache`; `false` when they are not to be trusted.
+priv fn send_pieces(
+    path: str, config: ScanConfig, stop: std.sync.Atomic<bool>, out: std.sync.Channel<ScanEvent>,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlock) else { return true }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(table) = read_table(fd, config) else { return true }
+    let pieces = piece_count(table.blocks)
+    let next = std.sync.Atomic.new(0u64)
+    let arrived = std.sync.Mutex.new(Arrived { waiting: std.Vec.filled(pieces, .None), sent: 0, files: 0, items: 0 })
+    let failed = std.sync.Atomic.new(false)
+    let _ = std.tasks.run_workers<bool>(std.num.min(pieces, std.tasks.Tasks.width())) { _ =>
+        let is_ok = load_pieces(fd, table, next, arrived, stop, out)
+        if !is_ok { failed.store(true, .Relaxed) }
+        is_ok
+    }
+    let a = std.sync.Mutex.into_inner(move arrived)
+    !failed.load(.Relaxed) && a.sent == pieces && a.files == table.files && a.items == table.items
+}
+
+/// How many pieces to load `blocks` in, none of them empty.
+priv fn piece_count(blocks: u64) -> u64 {
+    if blocks <= FIRST_BLOCKS { std.num.min(blocks, 1) } else { std.num.min(1 + blocks - FIRST_BLOCKS, CACHE_PIECES) }
+}
+
+/// Where piece `i` of `pieces` begins among `blocks`.
+priv fn piece_start(blocks: u64, i: u64, pieces: u64) -> u64 {
+    let first = std.num.min(blocks, FIRST_BLOCKS)
+    if i == 0 { 0 } else if pieces == 1 { blocks } else { first + (i - 1) * (blocks - first) / (pieces - 1) }
+}
+
+/// Loads pieces until none is left; `false` when one is damaged.
+priv fn load_pieces(
+    fd: std.os.Fd, table: Table, next: std.sync.Atomic<u64>, arrived: std.sync.Mutex<Arrived>,
+    stop: std.sync.Atomic<bool>, out: std.sync.Channel<ScanEvent>,
+) -> bool needs { std.sys.Fs } {
+    let pieces = arrived.with { a => a.waiting.len() }
+    while !stop.load(.Relaxed) {
+        let i = next.fetch_add(1, .Relaxed)
+        if i >= pieces { break }
+        let index = load_blocks(fd, table, piece_start(table.blocks, i, pieces), piece_start(table.blocks, i + 1, pieces)) ?? return false
+        arrived.with { a => a.pass_on(i, index, out) }
+    }
+    true
+}
+
+/// Pieces of a cache that threads have loaded.
+priv struct Arrived {
+    /// Those with an earlier one still missing.
+    waiting: Vec<Option<Index>>,
+    sent: u64,
+    files: u64,
+    items: u64,
+}
+
+/// Sends piece `i`, and those that waited for it, when it is their turn.
+priv fn Arrived.pass_on(mut a: Arrived, i: u64, move index: Index, out: std.sync.Channel<ScanEvent>) {
+    a.waiting[i] = .Some(index)
+    while a.sent < a.waiting.len() && std.mem.take(mut a.waiting[a.sent]) is .Some(ready) {
+        a.sent += 1
+        a.files += ready.files.len()
+        a.items += ready.items.len()
+        let _ = out.send(.Cached { index: ready })
+    }
+}
+
+/// A cache's table and what its footer says.
+priv struct Table {
+    entries: std.bytes.Bytes,
+    blocks: u64,
+    files: u64,
+    items: u64,
+}
+
+@derive(Copy)
+priv struct Block { at: u64, len: u64, sum: u64 }
+
+/// Reads the table of the cache `fd`; `.None` when it is not a whole cache for `config`.
+priv fn read_table(fd: std.os.Fd, config: ScanConfig) -> Option<Table> needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat_fd(fd)).ok()?
+    let wanted = head_for(config)
+    let first = wanted.len()
+    if !(st.kind is .File) || st.len < first + FOOTER_BYTES { return .None }
+
+    let head = std.bytes.Bytes.new()
+    if !read_exactly(fd, 0, first, mut head) || !head.view_of().eq(wanted.view_of()) { return .None }
+
+    let foot = std.bytes.Bytes.new()
+    if !read_exactly(fd, st.len - FOOTER_BYTES, FOOTER_BYTES, mut foot) { return .None }
+    let t: [u8] = foot.view_of()
+    let f = Footer {
+        table: std.bytes.load_u64_le(t, 0), blocks: std.bytes.load_u64_le(t, 8),
+        files: std.bytes.load_u64_le(t, 16), items: std.bytes.load_u64_le(t, 24),
+    }
+    let table_end = st.len - FOOTER_BYTES
+    if f.table < first || f.table > table_end || f.blocks > table_end / ENTRY_BYTES { return .None }
+    if table_end - f.table != f.blocks * ENTRY_BYTES { return .None }
+    let entries = std.bytes.Bytes.new()
+    if !read_exactly(fd, f.table, st.len - f.table, mut entries) { return .None }
+    let covered = entries.len() - 8
+    if std.hash.xxh64(entries.view_of()[..covered], std.hash.xxh64(head, 0)) != std.bytes.load_u64_le(entries, covered) { return .None }
+    let t = Table { entries, blocks: f.blocks, files: f.files, items: f.items }
+    if t.covers(first, f.table) { .Some(t) } else { .None }
+}
+
+/// Whether the blocks fill the file from `first` to `end`, each byte once.
+priv fn Table.covers(t: Table, first: u64, end: u64) -> bool {
+    let blocks = [t.entry(i) for i in 0..t.blocks]
+    blocks.sort_unstable_by { a, b => a.at.cmp(b.at) }
+    let at = first
+    for b in blocks {
+        if b.at != at || b.len == 0 || b.len > end - at { return false }
+        at += b.len
+    }
+    at == end
+}
+
+priv fn Table.entry(t: Table, i: u64) -> Block {
+    let b: [u8] = t.entries.view_of()
+    let from = i * ENTRY_BYTES
+    Block { at: std.bytes.load_u64_le(b, from), len: std.bytes.load_u64_le(b, from + 8), sum: std.bytes.load_u64_le(b, from + 16) }
+}
+
+/// The blocks of the table's entries `from..to`.
+priv fn load_blocks(fd: std.os.Fd, t: Table, from: u64, to: u64) -> Option<Index> needs { std.sys.Fs } {
+    let out = Index.new()
+    let block = std.bytes.Bytes.new()
+    for i in from..to {
+        let e = t.entry(i)
+        if !read_exactly(fd, e.at, e.len, mut block) || std.hash.xxh64(block, 0) != e.sum { return .None }
+        out.append(unpack_index(block)?)
+    }
+    .Some(out)
+}

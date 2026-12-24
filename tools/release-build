@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Builds release archives of snav into dist/.
+#
+# usage: tools/release-build VERSION TARGET...
+#   TARGET: linux-amd64 | linux-arm64 | darwin-amd64 | darwin-arm64 | windows-amd64 | windows-arm64
+#
+# Linux binaries are static, so they run on any distribution. The musl and GCC runtime files that
+# takes are Debian packages pinned by hash. Darwin targets need a Mac. Set MACOS_SIGN_IDENTITY to
+# sign them, and MACOS_NOTARY_KEY, MACOS_NOTARY_KEY_ID and MACOS_NOTARY_ISSUER_ID to notarize them.
+# Blood has no linker for Windows here, so it writes LLVM code, Clang compiles that, and Zig links it with
+# the MinGW libraries it brings along.
+set -euo pipefail
+# Stop on failures inside $(...) too; macOS's Bash is too old to know how, and needs it for nothing.
+shopt -s inherit_errexit 2>/dev/null || true
+cd "$(dirname "$0")/.."
+
+[ $# -ge 2 ] || { sed -n '4,5p' "$0" >&2; exit 2; }
+version="$1"
+shift
+# Run on any CPU of the architecture, not only recent ones.
+export BLOOD_CPU=generic
+dist="$PWD/dist"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$dist"
+
+toolchain="$(dirname "$(command -v blood)")"
+
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+
+# unpack_deb URL SHA256 DIR
+unpack_deb() {
+  local deb="$work/package.deb"
+  curl --fail --silent --show-error --location --proto '=https' --retry 3 -o "$deb" "$1"
+  [ "$(sha256 "$deb")" = "$2" ] || { echo "hash mismatch: $1" >&2; exit 1; }
+  mkdir -p "$3"
+  (cd "$work" && ar x package.deb data.tar.xz)
+  tar -xJf "$work/data.tar.xz" -C "$3"
+}
+
+# linux_sysroot ARCH DEB_ARCH MUSL_SHA256 GCC_SHA256: prints the sysroot's path
+linux_sysroot() {
+  local root="$work/$1" debian="https://deb.debian.org/debian/pool/main"
+  unpack_deb "$debian/m/musl/musl-dev_1.2.5-3.1~deb13u1_$2.deb" "$3" "$root"
+  unpack_deb "$debian/g/gcc-14/libgcc-14-dev_14.2.0-19_$2.deb" "$4" "$root/gcc"
+  cp "$root/gcc/usr/lib/gcc/$1-linux-gnu/14/"{crtbeginT.o,crtend.o,libgcc.a,libgcc_eh.a} "$root/usr/lib/$1-linux-musl/"
+  mkdir "$root/licenses"
+  # The notice is the same for every architecture.
+  unpack_deb "$debian/g/gcc-14/gcc-14-base_14.2.0-19_amd64.deb" 5b6825de4263824b78c4c51f6476414f3b4e89c2ab63e81dc8b9b5501e867cf6 "$root/gcc-base"
+  cp "$root/gcc-base/usr/share/doc/gcc-14-base/copyright" "$root/licenses/gcc-copyright.txt"
+  printf '%s\n' "$root"
+}
+
+# windows_build ARCH DIR: builds DIR/snav.exe
+windows_build() {
+  local code="$work/llvm-$1" flags
+  blood build snav.main --target "$1-pc-windows-msvc" --emit-ir -o "$code"
+  flags="$(sed -n 's/^cflags: //p' "$code/MANIFEST.txt")"
+  # shellcheck disable=SC2086 # The flags are separate words.
+  (cd "$code" && printf '%s\0' *.ll | xargs -0 -P "$(nproc)" -I{} clang --no-default-config -c $flags {} -o {}.obj)
+  # Microsoft's compiler defines this in every program that uses floating point.
+  echo 'int _fltused = 0;' >"$code/fltused.c"
+  # Long paths and UTF-8, as Blood's own Windows builds have it.
+  cat >"$code/snav.manifest" <<'XML'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>
+XML
+  echo '1 24 "snav.manifest"' >"$code/snav.rc"
+  (cd "$code" && zig rc /:auto-includes none snav.rc snav.res)
+  zig cc -target "$1-windows-gnu" -s -Wl,--stack,8388608 -o "$2/snav.exe" "$code"/*.obj "$code/fltused.c" "$code/snav.res" \
+    -lapi-ms-win-core-synch-l1-2-0 -lbcrypt -lws2_32 -luser32
+}
+
+# finds_symbols SNAV: whether it scans a directory with one symbol, in a terminal of its own, and quits cleanly
+finds_symbols() {
+  local home
+  # Its own home, so that it cannot show an index that another build saved.
+  home="$(mktemp -d "$work/home.XXXXXX")"
+  mkdir "$home/sample"
+  echo 'func Sample() {}' >"$home/sample/a.go"
+  # Escape quits, but is lost while snav starts. The loop ends in a broken pipe, so only the status of
+  # `script` counts, which is snav's. The alarm ends it if snav hangs.
+  (
+    set +o pipefail
+    while sleep 1 && printf '\033' 2>/dev/null; do :; done |
+      HOME="$home" perl -e 'alarm 60; exec @ARGV' script -q "$work/screen" "$1" --root "$home/sample" >/dev/null
+  ) || return 1
+  grep -aq 'done | candidates 1 ' "$work/screen"
+}
+
+for target in "$@"; do
+  out="$work/out-$target"
+  mkdir -p "$out"
+  sysroot=""
+  case "$target" in
+    windows-amd64) windows_build x86_64 "$out" ;;
+    windows-arm64) windows_build aarch64 "$out" ;;
+    linux-amd64)
+      sysroot="$(linux_sysroot x86_64 amd64 a3f7d47e452129bb65aae201d6c115abf4d5d3efb136b38b7c6b4fa03ec065e9 ca6f2d36d96b19b3eb71405b0b80134d8c89380b02204a2512e5c58ceb090628)"
+      BLOOD_MUSL_SYSROOT="$sysroot" blood build --target x86_64-unknown-linux-musl --lto thin -o "$out/snav"
+      ;;
+    linux-arm64)
+      sysroot="$(linux_sysroot aarch64 arm64 384ea029e3694baac696d3993d93246f9a4b3741c493697e1ceb7256d8820748 64b8ebc7182a69aa9525df6eab5e7eb849b947e350d821549f8a8a3e9b19e5ba)"
+      BLOOD_MUSL_SYSROOT="$sysroot" blood build --target aarch64-unknown-linux-musl --lto thin -o "$out/snav"
+      ;;
+    # Blood's code for Intel Macs refers to other object files in a way Mach-O cannot express. Full LTO makes it one.
+    darwin-amd64) MACOSX_DEPLOYMENT_TARGET=11.0 blood build --target x86_64-apple-darwin --lto full -o "$out/snav" ;;
+    darwin-arm64) MACOSX_DEPLOYMENT_TARGET=11.0 blood build --target aarch64-apple-darwin -o "$out/snav" ;;
+    *) echo "unknown target: $target" >&2; exit 2 ;;
+  esac
+
+  if [[ "$target" == darwin-* && -n "${MACOS_SIGN_IDENTITY:-}" ]]; then
+    codesign --force --timestamp --options runtime --sign "$MACOS_SIGN_IDENTITY" "$out/snav"
+    if [ -n "${MACOS_NOTARY_KEY:-}" ]; then
+      ditto -c -k "$out/snav" "$work/notarize.zip"
+      # notarytool succeeds even when Apple rejects the binary: only the status tells.
+      xcrun notarytool submit "$work/notarize.zip" --wait --output-format json \
+        --key "$MACOS_NOTARY_KEY" --key-id "$MACOS_NOTARY_KEY_ID" --issuer "$MACOS_NOTARY_ISSUER_ID" >"$work/notary.json"
+      cat "$work/notary.json"
+      [ "$(plutil -extract status raw -o - "$work/notary.json")" = "Accepted" ] || { echo "notarization was not accepted" >&2; exit 1; }
+    fi
+  fi
+
+  if [[ "$target" == darwin-* ]]; then
+    arch="${target#darwin-}"
+    if ! arch "-${arch/amd64/x86_64}" /usr/bin/true 2>/dev/null; then
+      echo "this Mac cannot run $target programs: snav is not tried" >&2
+    elif ! finds_symbols "$out/snav"; then
+      cat "$work/screen" >&2
+      echo "snav does not work on $target" >&2
+      exit 1
+    fi
+  fi
+
+  cp LICENSE README.md THIRD_PARTY_LICENSES.md "$out/"
+  mkdir "$out/licenses"
+  for notice in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+    cp "$toolchain/$notice" "$out/licenses/blood-$notice"
+  done
+  if [[ "$target" == windows-* ]]; then
+    zig_root="$(dirname "$(zig env | sed -nE 's/^ *\.?"?lib_dir"?[:=, ]+"(.*)",?$/\1/p')")"
+    cp "$zig_root/lib/libc/mingw/COPYING" "$out/licenses/mingw-w64-copying.txt"
+    cp "$zig_root/LICENSE" "$out/licenses/zig-LICENSE"
+    cp "$zig_root/lib/libunwind/LICENSE.TXT" "$out/licenses/llvm-LICENSE.txt"
+  fi
+  if [ -n "$sysroot" ]; then
+    cp "$sysroot/usr/share/doc/musl-dev/copyright" "$out/licenses/musl-copyright.txt"
+    cp "$sysroot/licenses/gcc-copyright.txt" "$out/licenses/"
+  fi
+  if [[ "$target" == windows-* ]]; then
+    archive="snav_${version}_${target/-/_}.zip"
+    rm -f "$dist/$archive"
+    (cd "$out" && python3 -m zipfile -c "$dist/$archive" snav.exe LICENSE README.md THIRD_PARTY_LICENSES.md licenses)
+    echo "built dist/$archive"
+    continue
+  fi
+  archive="snav_${version}_${target/-/_}.tar.gz"
+  tar -czf "$dist/$archive" -C "$out" snav LICENSE README.md THIRD_PARTY_LICENSES.md licenses
+  echo "built dist/$archive"
+done

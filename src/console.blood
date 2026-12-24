@@ -1,0 +1,126 @@
+/// The Windows console, made to behave like the other terminals: keys arrive as the escape
+/// sequences `keys.blood` reads, and output understands escape codes. On other systems nothing here
+/// is called.
+namespace snav
+
+priv const STANDARD_INPUT: i32 = -10
+priv const STANDARD_OUTPUT: i32 = -11
+priv const KEY_EVENT: u16 = 1
+priv const ANY_CTRL: u32 = 0x000c
+
+@repr(C)
+pub struct ConsoleRecords { items: [std.sys.WinInputRecord; 32] }
+
+pub extern service ConsoleSys {
+    @target(os: "windows")
+    fn standard_handle(which: i32) -> u64 = "GetStdHandle";
+    @target(os: "windows")
+    fn mode(handle: u64, mut mode: u32) -> i32 = "GetConsoleMode";
+    @target(os: "windows")
+    fn set_mode(handle: u64, mode: u32) -> i32 = "SetConsoleMode";
+    @target(os: "windows")
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    @target(os: "windows")
+    fn read_records(handle: u64, mut records: ConsoleRecords, most: u32, mut count: u32) -> i32 = "ReadConsoleInputW";
+    @target(os: "windows")
+    fn screen_info(handle: u64, mut info: std.sys.WinConsoleScreenBufferInfo) -> i32 = "GetConsoleScreenBufferInfo";
+}
+
+/// What other terminals send for a key that comes without a character. Ctrl-Space always does, as Ctrl
+/// and whichever key has the `@`; the others only on consoles that know no escape codes for input, such
+/// as older ones of Windows 10.
+priv fn bare_key(key: u32, ctrl: bool) -> str {
+    match key {
+        0x08 => "\x7f",
+        0x09 => "\t",
+        0x0d => "\r",
+        0x1b => "\x1b",
+        0x21 => "\x1b[5~",
+        0x22 => "\x1b[6~",
+        0x23 => "\x1b[F",
+        0x24 => "\x1b[H",
+        0x25 => if ctrl { "\x1b[1;5D" } else { "\x1b[D" },
+        0x26 => "\x1b[A",
+        0x27 => if ctrl { "\x1b[1;5C" } else { "\x1b[C" },
+        0x28 => "\x1b[B",
+        0x2e => "\x1b[3~",
+        // The space bar, digits, letters and punctuation.
+        _ => if ctrl && (key == 0x20 || (key >= 0x30 && key <= 0x5a) || (key >= 0xba && key <= 0xe2)) { "\0" } else { "" },
+    }
+}
+
+/// The console's handles, and its modes from before snav changed them.
+@derive(Copy, Default)
+pub struct Console {
+    priv input: u64,
+    priv output: u64,
+    priv input_mode: u32,
+    priv output_mode: u32,
+    /// The first half of a character that takes two UTF-16 units.
+    priv high: u16,
+}
+
+/// Switches the console to raw keys and escape codes; `.None` when there is no console.
+pub fn Console.open() -> Option<Console> needs { ConsoleSys } {
+    if !(std.os.target() is .Windows) { return .None }
+    let c = Console { input: ConsoleSys.standard_handle(STANDARD_INPUT), output: ConsoleSys.standard_handle(STANDARD_OUTPUT), ..Console.default() }
+    if ConsoleSys.mode(c.input, mut c.input_mode) == 0 || ConsoleSys.mode(c.output, mut c.output_mode) == 0 { return .None }
+    let raw = std.sys.win_tty_raw_input_mode(c.input_mode) | std.sys.WIN_ENABLE_VIRTUAL_TERMINAL_INPUT
+    // The low bit is `ENABLE_PROCESSED_OUTPUT`, which escape codes need.
+    let escapes = c.output_mode | 1 | std.sys.WIN_ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    if ConsoleSys.set_mode(c.input, raw) == 0 { return .None }
+    if ConsoleSys.set_mode(c.output, escapes) == 0 {
+        let _ = ConsoleSys.set_mode(c.input, c.input_mode)
+        return .None
+    }
+    .Some(c)
+}
+
+pub fn Console.restore(c: Console) needs { ConsoleSys } {
+    if !(std.os.target() is .Windows) { return }
+    let _ = ConsoleSys.set_mode(c.input, c.input_mode)
+    let _ = ConsoleSys.set_mode(c.output, c.output_mode)
+}
+
+/// The window's columns and rows.
+pub fn Console.size(c: Console) -> (u64, u64) needs { ConsoleSys } {
+    if !(std.os.target() is .Windows) { return (80, 24) }
+    let info = std.sys.WinConsoleScreenBufferInfo {
+        size_x: 0, size_y: 0, cur_x: 0, cur_y: 0, attrs: 0, win_left: 0, win_top: 0, win_right: 0, win_bottom: 0, max_x: 0, max_y: 0,
+    }
+    if ConsoleSys.screen_info(c.output, mut info) == 0 { return (80, 24) }
+    let columns = info.win_right.to_i64() - info.win_left.to_i64() + 1
+    let rows = info.win_bottom.to_i64() - info.win_top.to_i64() + 1
+    if columns < 1 || rows < 1 { (80, 24) } else { (columns.to_u64(), rows.to_u64()) }
+}
+
+/// Appends what the pressed keys in `records` send to `out`.
+pub fn Console.decode(mut c: Console, records: [std.sys.WinInputRecord], mut out: std.bytes.Bytes) {
+    for r in records {
+        if r.event_type != KEY_EVENT || r.d0 == 0 { continue }
+        let unit = (r.d2 >> 16).to_u16()
+        let times = std.num.max(r.d1 & 0xffff, 1)
+        if unit == 0 {
+            for _ in 0..times { out.push_str(bare_key(r.d1 >> 16, (r.d3 & ANY_CTRL) != 0)) }
+        } else if std.utf16.is_high_surrogate(unit) {
+            c.high = unit
+        } else if std.utf16.is_low_surrogate(unit) {
+            if c.high != 0 { let _ = out.push_scalar(std.utf16.surrogate_scalar(c.high, unit)) }
+            c.high = 0
+        } else {
+            for _ in 0..times { let _ = out.push_scalar(unit.to_u32()) }
+        }
+    }
+}
+
+/// Appends the keys pressed within `ms` to `out`; `false` when the console is gone.
+pub fn Console.read(mut c: Console, ms: u64, mut out: std.bytes.Bytes) -> bool needs { ConsoleSys } {
+    if !(std.os.target() is .Windows) { return false }
+    if ConsoleSys.wait(c.input, ms.to_u32()) != 0 { return true }
+    let blank = std.sys.WinInputRecord { event_type: 0, pad: 0, d0: 0, d1: 0, d2: 0, d3: 0 }
+    let records = ConsoleRecords { items: [blank; 32] }
+    let count: u32 = 0
+    if ConsoleSys.read_records(c.input, mut records, 32, mut count) == 0 { return false }
+    c.decode(records.items[..count.to_u64()], mut out)
+    true
+}

@@ -1,0 +1,110 @@
+/// The Windows clipboard, asked directly: its command-line tools take a second to start or garble
+/// letters. On other systems nothing here is called.
+namespace snav
+
+priv const UNICODE_TEXT: u32 = 13
+priv const MOVABLE: u32 = 2
+/// Another program may have it open for a moment.
+priv const OPEN_TRIES: u64 = 20
+
+pub extern service ClipboardSys {
+    @target(os: "windows")
+    fn open(owner: u64) -> i32 = "OpenClipboard";
+    @target(os: "windows")
+    fn close() -> i32 = "CloseClipboard";
+    @target(os: "windows")
+    fn empty() -> i32 = "EmptyClipboard";
+    @target(os: "windows")
+    fn set(format: u32, memory: u64) -> u64 = "SetClipboardData";
+    @target(os: "windows")
+    fn get(format: u32) -> u64 = "GetClipboardData";
+    @target(os: "windows")
+    fn allocate(flags: u32, bytes: u64) -> u64 = "GlobalAlloc";
+    @target(os: "windows")
+    fn release(memory: u64) -> u64 = "GlobalFree";
+    @target(os: "windows")
+    fn size(memory: u64) -> u64 = "GlobalSize";
+    @target(os: "windows")
+    fn lock(memory: u64) -> u64 = "GlobalLock";
+    @target(os: "windows")
+    fn unlock(memory: u64) -> i32 = "GlobalUnlock";
+    @target(os: "windows")
+    fn copy_in(to: u64, @ptr from: [u8], bytes: u64) = "RtlMoveMemory";
+    @target(os: "windows")
+    fn copy_out(@ptr mut to: [u8], from: u64, bytes: u64) = "RtlCopyMemory";
+    @target(os: "windows")
+    fn sleep(ms: u32) = "Sleep";
+}
+
+priv fn open_clipboard() -> bool needs { ClipboardSys } {
+    // Every function that makes such a call needs this check for itself, or other systems do not build.
+    if !(std.os.target() is .Windows) { return false }
+    for _ in 0..OPEN_TRIES {
+        if ClipboardSys.open(0) != 0 { return true }
+        ClipboardSys.sleep(5)
+    }
+    false
+}
+
+/// Puts `text` on the clipboard; answers whether that worked.
+pub fn set_clipboard(text: str) -> bool needs { ClipboardSys } {
+    if !(std.os.target() is .Windows) || !open_clipboard() { return false }
+    defer { let _ = ClipboardSys.close() }
+    let bytes = to_utf16(text)
+    let memory = ClipboardSys.allocate(MOVABLE, bytes.len())
+    if memory == 0 { return false }
+    let at = ClipboardSys.lock(memory)
+    if at != 0 {
+        ClipboardSys.copy_in(at, bytes, bytes.len())
+        let _ = ClipboardSys.unlock(memory)
+        let _ = ClipboardSys.empty()
+        // From here on the memory is the system's.
+        if ClipboardSys.set(UNICODE_TEXT, memory) != 0 { return true }
+    }
+    let _ = ClipboardSys.release(memory)
+    false
+}
+
+/// The text on the clipboard; `.None` when there is none.
+pub fn get_clipboard() -> Option<str> needs { ClipboardSys } {
+    if !(std.os.target() is .Windows) || !open_clipboard() { return .None }
+    defer { let _ = ClipboardSys.close() }
+    let memory = ClipboardSys.get(UNICODE_TEXT)
+    if memory == 0 { return .None }
+    let at = ClipboardSys.lock(memory)
+    if at == 0 { return .None }
+    let size = ClipboardSys.size(memory)
+    let bytes: Vec<u8> = std.Vec.filled(size, 0)
+    ClipboardSys.copy_out(mut bytes, at, size)
+    let _ = ClipboardSys.unlock(memory)
+    .Some(from_utf16(bytes))
+}
+
+/// `text` in little-endian UTF-16, with a zero at the end.
+pub fn to_utf16(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in text.chars() {
+        let scalar: u32 = c
+        let units: Vec<u32> = if scalar < 0x1_0000 { [scalar] } else { [0xd7c0 + (scalar >> 10), 0xdc00 + (scalar & 0x3ff)] }
+        for u in units {
+            out.push((u & 0xff).to_u8())
+            out.push((u >> 8).to_u8())
+        }
+    }
+    out.push(0)
+    out.push(0)
+    out
+}
+
+/// The text `to_utf16` made `bytes` from: what comes before the first zero.
+pub fn from_utf16(bytes: [u8]) -> str {
+    let units: Vec<u16> = []
+    let at: u64 = 0
+    while at + 1 < bytes.len {
+        let unit = std.bytes.load_u16_le(bytes, at)
+        if unit == 0 { break }
+        units.push(unit)
+        at += 2
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}

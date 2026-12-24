@@ -1,0 +1,95 @@
+namespace snav
+
+priv fn key_text(mut k: KeyFinder, text: str, path: str) -> str {
+    match k.find(text, path, Content.of(base_name(path))) {
+        .Text { from, to } => text[from.to_u64()..to.to_u64()].clone(),
+        .Path { from, to } => path[from.to_u64()..to.to_u64()].clone(),
+    }
+}
+
+test "every key pattern compiles" { assert KeyFinder.new().patterns.len() == KEY_PATTERNS.len() }
+
+test "the key is the name a line declares" {
+    let cases: [(str, str); 32] = [
+        ("namespace Symfind.Core;", "Symfind.Core"),
+        ("module SearchKit", "SearchKit"),
+        ("inline namespace symfind::core {", "symfind::core"),
+        ("public class SearchIndex : Base {", "SearchIndex"),
+        ("public static void Search(string query) {", "Search"),
+        ("Expected<int> LLVMContext::create(int x) {", "create"),
+        ("func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {", "ServeHTTP"),
+        ("data class SearchIndex(val id: Int)", "SearchIndex"),
+        ("suspend fun search() = unit", "search"),
+        ("export default class QueryEngine {", "QueryEngine"),
+        ("final class Tokenizer extends Base {}", "Tokenizer"),
+        ("pub struct GitPanel {", "GitPanel"),
+        ("pub(crate) struct GitPanel {", "GitPanel"),
+        ("const Mode = enum { fast, slow };", "Mode"),
+        ("test \"parses config\" {", "parses config"),
+        ("\"editor.fontSize\": 14,", "editor.fontSize"),
+        ("log-level: debug", "log-level"),
+        ("log.level = \"debug\"", "log.level"),
+        ("- name: web", "name"),
+        ("[database.production]", "database.production"),
+        ("[[inputs.http]]", "inputs.http"),
+        ("export APP_ENV=dev", "APP_ENV"),
+        ("log.level=debug", "log.level"),
+        ("resource \"aws_instance\" \"web\" {", "web"),
+        ("module \"network\" {", "network"),
+        ("terraform {", "terraform"),
+        ("<add key=\"ConnectionStrings__Main\" value=\"dsn\" />", "ConnectionStrings__Main"),
+        ("<appSettings>", "appSettings"),
+        ("type LangID = lang.ID", "LangID"),
+        ("export const $$store = 1", "$$store"),
+        ("const (", "sample"),
+        ("var", "sample"),
+    ]
+    let k = KeyFinder.new()
+    for c in cases { std.test.assert_eq(c.0, key_text(mut k, c.0, "src/sample.txt"), c.1) }
+}
+
+test "configuration files are read without the declaration patterns" {
+    let k = KeyFinder.new()
+    assert key_text(mut k, "class: big", "a.yaml") == "class"
+    assert key_text(mut k, "'a b': 1", "a.yaml") == "a b"
+    assert key_text(mut k, "<item ID='x1'>", "a.xml") == "x1"
+}
+
+/// The first of `KEY_PATTERNS` that names something in `line`.
+priv fn pattern_key(mut k: KeyFinder, line: [u8]) -> Option<Key> {
+    for p in k.patterns {
+        if p.find_from(line, 0, mut k.scratch) is .Some(found) {
+            if found.group is .Some(g) { return .Some(in_text(g.0, g.1)) }
+        }
+    }
+    .None
+}
+
+/// Fragments of lines, chosen to come close to naming something.
+priv const PIECES: [str; 58] = [
+    "export", "inline", "namespace", "module", "package", "default", "async", "public", "private", "static", "final",
+    "function", "class", "interface", "type", "enum", "record", "const", "let", "var", "func", "pub", "pub(crate)", "fn",
+    "struct", "trait", "mod", "test", "def", "virtual", "override", "native", "fun", "object", "typealias", "val", "data",
+    "suspend", "a", "Foo", "x$$", "$$y", "a.b", "a::b", "a-b", "List<T>", "é", "9z", "(", "(a b)", "{", ":", "=", "\"a b\"",
+    "\"\\\"\"", "\"é", "::", "\t",
+]
+
+test "word_key agrees with the patterns it stands for" (seed: u64) {
+    let k = KeyFinder.new()
+    let state = seed * 7919 + 1
+    let named: u64 = 0
+    for _ in 0u64..4000u64 {
+        let line = ""
+        for _ in 0..1 + (state >> 40) % 7 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            line.push(PIECES[(state >> 33) % PIECES.len()])
+            if (state >> 60) > 3 { line.push(" ") }
+        }
+        let b: [u8] = line
+        if !is_name_byte(b[0]) { continue }
+        let want = pattern_key(mut k, b)
+        if want is .Some(_) { named += 1 }
+        std.test.assert_eq(line, word_key(b), want)
+    }
+    assert named > 400
+}

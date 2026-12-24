@@ -1,0 +1,178 @@
+/// The command line.
+namespace snav
+
+@derive(Copy, Eq, Show)
+pub enum Context {
+    /// Colour each line by itself.
+    Synthetic,
+    /// Read the lines above it first.
+    File,
+}
+
+pub struct Options {
+    pub root: str = ".",
+    pub pattern: str = "",
+    pub preview: bool = true,
+    pub cache_size: u64 = 20_000,
+    pub workers: u64 = 0,
+    pub visible_buffer: u64 = 30,
+    pub context_radius: u64 = 40,
+    pub editor_cmd: str = "",
+    pub no_ignore: bool = false,
+    pub exclude_tests: bool = false,
+    pub theme: str = "nord",
+    pub context: Context = .File,
+    pub debounce_ms: u64 = 100,
+}
+
+pub enum Parsed {
+    Run { options: Options },
+    Help,
+    /// The command line is wrong; the message says how.
+    Wrong { message: str },
+}
+
+@derive(Copy)
+priv enum FlagKind { Switch, Number, Text }
+
+priv struct FlagInfo {
+    name: str,
+    kind: FlagKind,
+    help: str,
+    /// Shown as the default when it is not empty.
+    default: str = "",
+}
+
+priv const FLAGS: [FlagInfo; 13] = [
+    FlagInfo { name: "cache-size", kind: .Number, help: "highlighted lines to keep in memory", default: "20000" },
+    FlagInfo { name: "context-radius", kind: .Number, help: "lines above a line to read before highlighting it", default: "40" },
+    FlagInfo { name: "debounce-ms", kind: .Number, help: "query debounce in milliseconds", default: "100" },
+    FlagInfo { name: "editor-cmd", kind: .Text, help: "override open command, supports {file} {line} {col} {target}" },
+    FlagInfo { name: "exclude-tests", kind: .Switch, help: "exclude common test directories and test filename patterns" },
+    FlagInfo { name: "highlight-context", kind: .Text, help: "highlight mode: synthetic or file", default: "\"file\"" },
+    FlagInfo { name: "no-ignore", kind: .Switch, help: "disable ignore files (.gitignore/.ignore/.rgignore)" },
+    FlagInfo { name: "pattern", kind: .Text, help: "search for lines matching this regular expression instead of declarations and config keys" },
+    FlagInfo { name: "preview", kind: .Switch, help: "show preview pane", default: "true" },
+    FlagInfo { name: "root", kind: .Text, help: "search root", default: "\".\"" },
+    FlagInfo { name: "theme", kind: .Text, help: "color theme (for example: nord, dracula, monokai, github, solarized-dark)", default: "\"nord\"" },
+    FlagInfo { name: "visible-buffer", kind: .Number, help: "rows past the visible ones to highlight ahead", default: "30" },
+    FlagInfo { name: "workers", kind: .Number, help: "search threads (default one less than the machine has)" },
+]
+
+pub fn usage(program: str) -> str {
+    let out = """
+        Usage of $program:
+          $program [flags] [root]
+          $program update
+
+        Commands:
+          update  reinstall the latest release into the current executable directory
+
+        Flags:
+
+        """
+    for f in FLAGS {
+        out.push("  --${f.name}")
+        out.push(match f.kind { .Switch => "\n", .Number => " int\n", .Text => " string\n" })
+        out.push("    \t${f.help}")
+        if !f.default.is_empty() { out.push(" (default ${f.default})") }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn parse_switch(value: str) -> Option<bool> {
+    match value {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => .Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => .Some(false),
+        _ => .None,
+    }
+}
+
+/// The largest useful value of a numeric flag; more is taken as this much.
+priv fn most_for(name: str) -> u64 {
+    match name {
+        "workers" => 256,
+        "visible-buffer" => 1_000,
+        "debounce-ms" => 60_000,
+        _ => 10_000_000,
+    }
+}
+
+/// Sets the flag called `name`; `false` when `value` does not suit it.
+priv fn Options.set(mut o: Options, name: str, value: str) -> bool {
+    // A negative number means the least there is.
+    let given: Option<u64> = if value.starts_with("-") {
+        let below: Option<i64> = try std.num.parse_i64(value)
+        if below is .Some(_) { .Some(0) } else { .None }
+    } else {
+        try std.num.parse_u64(value)
+    }
+    let number: Option<u64> = match given { .Some(n) => .Some(std.num.min(n, most_for(name))), .None => .None }
+    let switch = parse_switch(value)
+    match name {
+        "cache-size" => o.cache_size = number ?? return false,
+        "context-radius" => o.context_radius = number ?? return false,
+        "debounce-ms" => o.debounce_ms = number ?? return false,
+        "visible-buffer" => o.visible_buffer = number ?? return false,
+        "workers" => o.workers = number ?? return false,
+        "exclude-tests" => o.exclude_tests = switch ?? return false,
+        "no-ignore" => o.no_ignore = switch ?? return false,
+        "preview" => o.preview = switch ?? return false,
+        "editor-cmd" => o.editor_cmd = value.clone(),
+        "pattern" => o.pattern = if value.trim() == DECLARATION_PATTERN { "" } else { value.trim() },
+        "root" => o.root = value.clone(),
+        "theme" => o.theme = value.clone(),
+        "highlight-context" => match std.text.ascii_lower_str(value.trim()) {
+            "" | "synthetic" => o.context = .Synthetic,
+            "file" => o.context = .File,
+            _ => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn flag_named(name: str) -> Option<u64> {
+    for i in 0..FLAGS.len() { if FLAGS[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Reads `args`, in Go's flag style: `-name` and `--name` are the same, a value follows `=` or a
+/// space, and the first argument that is not a flag ends them.
+pub fn Options.parse(args: Vec<str>) -> Parsed {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-" || !arg.starts_with("-") { break }
+        i += 1
+        if arg == "--" { break }
+        let body = arg[(if arg.starts_with("--") { 2 } else { 1 })..].clone()
+        let eq = (try body.find("=")).ok()
+        let name = match eq { .Some(at) => body[..at].clone(), .None => body.clone() }
+        if name == "h" || name == "help" { return .Help }
+        let .Some(known) = flag_named(name) else {
+            return .Wrong("flag provided but not defined: -$name")
+        }
+        let value = match eq {
+            .Some(at) => body[at + 1..].clone(),
+            .None => if FLAGS[known].kind is .Switch {
+                "true"
+            } else {
+                if i >= args.len() { return .Wrong("flag needs an argument: -$name") }
+                i += 1
+                args[i - 1].clone()
+            },
+        }
+        if !o.set(name, value) {
+            return .Wrong(if name == "highlight-context" {
+                "invalid --highlight-context: \"$value\" (use synthetic or file)"
+            } else {
+                "invalid value \"$value\" for flag -$name"
+            })
+        }
+    }
+    if i < args.len() { o.root = args[i].clone() }
+    .Run(o)
+}

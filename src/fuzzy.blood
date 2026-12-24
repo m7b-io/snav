@@ -1,0 +1,155 @@
+/// Subsequence matching: whether a query's characters appear in order in a text, and how well.
+namespace snav
+
+/// A trimmed query, as typed and in lowercase. Spaces separate words and match nothing.
+@derive(Eq, Show)
+pub struct Query {
+    pub raw: Vec<u32>,
+    pub lower: Vec<u32>,
+    /// How many characters are not spaces.
+    pub letters: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Score {
+    pub points: i32,
+    /// Characters from the first match to the last, both included.
+    pub span: u64,
+}
+
+@inline
+priv fn lower_scalar(c: u32) -> u32 {
+    if c < 0x80 {
+        if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    } else if is_scalar(c) {
+        std.text.lower_char(std.text.Char(c))
+    } else {
+        c
+    }
+}
+
+pub fn Query.parse(text: str) -> Query {
+    let raw: Vec<u32> = []
+    for c in text.trim().chars() {
+        let scalar: u32 = c
+        raw.push(scalar)
+    }
+    let lower = [lower_scalar(c) for c in raw]
+    let letters: u64 = 0
+    for c in raw { if !is_space_char(c, true) { letters += 1 } }
+    Query { raw, lower, letters }
+}
+
+pub fn Query.is_empty(q: Query) -> bool { q.letters == 0 }
+
+/// Whether every match of `q` is also a match of `shorter`.
+pub fn Query.extends(q: Query, shorter: Query) -> bool {
+    let n = shorter.lower.len()
+    n > 0 && q.lower.len() > n && q.lower[0..n].eq(shorter.lower.view_of())
+}
+
+@inline
+priv fn skip_query_space(q: [u32], at: u64) -> u64 {
+    let i = at
+    while i < q.len && is_space_char(q[i], true) { i += 1 }
+    i
+}
+
+/// Whether a word can begin right after `c`.
+@inline
+priv fn is_boundary(c: u32) -> bool {
+    if c < 0x80 { return !std.text.is_ascii_alnum(c.to_u8()) }
+    !is_scalar(c) || !std.text.is_alphanumeric(std.text.Char(c))
+}
+
+/// Scores the leftmost way to find `q` in `text`, or `.None` when some character is missing.
+pub fn fuzzy_score(text: [u8], q: Query) -> Option<Score> {
+    if q.letters == 0 { return .Some(Score { points: 0, span: 0 }) }
+    if std.bytes.is_ascii(text) { score_ascii(text, q) } else { score_unicode(text, q) }
+}
+
+/// `fuzzy_score` for text whose characters are bytes: only the matching ones need a closer look.
+priv fn score_ascii(text: [u8], q: Query) -> Option<Score> {
+    let want: [u32] = q.lower.view_of()
+    let raw: [u32] = q.raw.view_of()
+    let next = skip_query_space(want, 0)
+    let points: i32 = 0
+    let first: u64 = 0
+    let last: u64 = 0
+    let any = false
+    for i in 0..text.len {
+        let c = text[i].to_u32()
+        if lower_scalar(c) != want[next] { continue }
+        points += match_points(i == 0 || is_boundary(text[i - 1].to_u32()), any && last + 1 == i, c == raw[next])
+        if !any { first = i }
+        any = true
+        last = i
+        next = skip_query_space(want, next + 1)
+        if next == want.len { return .Some(finished_score(points, first, last, text.len, q)) }
+    }
+    .None
+}
+
+priv fn score_unicode(text: [u8], q: Query) -> Option<Score> {
+    let want: [u32] = q.lower.view_of()
+    let raw: [u32] = q.raw.view_of()
+    let next = skip_query_space(want, 0)
+    let points: i32 = 0
+    let index: u64 = 0
+    let first: u64 = 0
+    let last: u64 = 0
+    let any = false
+    let after_boundary = true
+    let at: u64 = 0
+    while at < text.len {
+        let (c, len) = char_at(text, at)
+        let lower = lower_scalar(c)
+        if next < want.len && lower == want[next] {
+            points += match_points(after_boundary, any && last + 1 == index, c == raw[next])
+            if !any { first = index }
+            any = true
+            last = index
+            next = skip_query_space(want, next + 1)
+        }
+        after_boundary = is_boundary(lower)
+        index += 1
+        at += len
+    }
+    if next < want.len { .None } else { .Some(finished_score(points, first, last, index, q)) }
+}
+
+/// What one matching character is worth.
+@inline
+priv fn match_points(starts_word: bool, follows_match: bool, same_case: bool) -> i32 {
+    10 + (if starts_word { 8 } else { 0 }) + (if follows_match { 6 } else { 0 }) + (if same_case { 7 } else { 0 })
+}
+
+/// The score of a whole match from `first` to `last` in a text of `len` characters.
+priv fn finished_score(matched: i32, first: u64, last: u64, len: u64, q: Query) -> Score {
+    let points = matched
+    if len > q.lower.len() { points -= (len - q.lower.len()).to_i32() }
+    if len < 40 { points += 40 - len.to_i32() }
+    let span = last - first + 1
+    if span == q.letters { points += 12 } else { points -= ((span - q.letters) * 2).to_i32() }
+    Score { points, span }
+}
+
+/// Which characters of `text` the leftmost match of `q` uses; empty when there is none.
+pub fn fuzzy_positions(text: [u8], q: Query) -> Vec<u64> {
+    let want: [u32] = q.lower.view_of()
+    let out: Vec<u64> = []
+    let next = skip_query_space(want, 0)
+    let index: u64 = 0
+    let at: u64 = 0
+    while at < text.len && next < want.len {
+        let (c, len) = char_at(text, at)
+        if lower_scalar(c) == want[next] {
+            out.push(index)
+            next = skip_query_space(want, next + 1)
+        }
+        index += 1
+        at += len
+    }
+    if next < want.len { out.clear() }
+    out
+}

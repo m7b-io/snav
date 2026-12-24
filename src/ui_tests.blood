@@ -1,0 +1,307 @@
+namespace snav
+
+priv const CONTROL_KEYS: str = "\x01\x0b\r\t\x7f"
+
+test "terminal bytes become keys" {
+    let input = std.bytes.Bytes.new()
+    input.push_str("aé\x1b[A\x1bOB\x1b[5~\x1b[6~\x1b[H\x1b[4~\x1b[3~\x1b[1;5C\x1bb\x1b\x7f")
+    input.push_byte(0)
+    input.push_str(CONTROL_KEYS)
+    assert take_keys(mut input, false) == [
+        .Char('a'), .Char(0xe9), .Up, .Down, .PageUp, .PageDown, .Home, .End, .Delete, .WordRight, .Alt('b'), .Alt(0x7f),
+        .Ctrl(' '), .Ctrl('a'), .Ctrl('k'), .Enter, .Tab, .Backspace,
+    ]
+    assert input.is_empty()
+}
+
+test "an unfinished sequence waits for the rest" {
+    let input = std.bytes.Bytes.new()
+    input.push_str("x\x1b[")
+    assert take_keys(mut input, false) == [.Char('x')]
+    input.push_str("B")
+    assert take_keys(mut input, false) == [.Down]
+    input.push_str("\x1b")
+    assert take_keys(mut input, false).is_empty()
+    assert take_keys(mut input, true) == [.Escape]
+    input.push_str("\x1b[200~a\x1b[A b")
+    assert take_keys(mut input, false).is_empty()
+    input.push_str("\x1b[201~c")
+    assert take_keys(mut input, false) == [.Paste("a\x1b[A b"), .Char('c')]
+    input.push_str("\x1b[200~ab")
+    assert in_paste(input) && take_keys(mut input, true) == [.Paste("ab")]
+    input.push_str("\x1b[200~")
+    for _ in 0u64..70_000u64 { input.push_byte('x') }
+    input.push_str("\x1b[201")
+    trim_paste(mut input)
+    input.push_str("~")
+    assert input.len() < 40_000 && take_keys(mut input, false).len() == 1
+}
+
+priv fn typed(keys: Vec<KeyPress>) -> (str, u64) {
+    let f = Field.new()
+    for k in keys { f.press(k) }
+    (f.text(), f.cursor)
+}
+
+test "the query field edits like a shell prompt" {
+    let words: KeyPress = .Paste("ab cd\nef")
+    assert typed([words.clone()]) == ("ab cd ef", 8)
+    assert typed([words.clone(), .Ctrl('w')]) == ("ab cd ", 6)
+    assert typed([words.clone(), .WordLeft, .WordLeft, .Ctrl('k')]) == ("ab ", 3)
+    assert typed([words.clone(), .Ctrl('a'), .Alt('d'), .Delete]) == ("cd ef", 0)
+    assert typed([words.clone(), .Left, .Backspace, .Char('X'), .Right, .Ctrl('e')]) == ("ab cd Xf", 8)
+    assert typed([.Backspace, .Delete, .Left, .Right, .WordLeft, .WordRight]) == ("", 0)
+}
+
+test "a long query scrolls with its cursor" {
+    let f = Field.new()
+    f.press(.Paste("0123456789"))
+    assert f.visible(4) == (6, 10)
+    f.press(.Ctrl('a'))
+    assert f.visible(4) == (0, 4)
+}
+
+test "text is shortened to the cells it may take" {
+    assert fit_text("abcdef", 6) == "abcdef"
+    assert fit_text("abcdef", 5) == "ab..."
+    assert fit_text("abcdef", 3) == "abc"
+    assert fit_text("日本語テスト", 7) == "日本..."
+    assert fit_text("a\tb", 9) == "a    b"
+    assert fit_text("a\x1b[31mb\r", 9) == "a\u{fffd}[31mb"
+}
+
+test "themes are found by name, with a few aliases" {
+    for name in ["dracula", "", " Nord ", "solarized", "one-dark"] {
+        assert (try Theme.named(name, .True)).is_ok()
+    }
+    assert (try Theme.named("this-theme-does-not-exist", .True)).is_err()
+}
+
+test "colours are written for the terminal's depth" {
+    let cases: [(ColorDepth, str); 4] = [
+        (.True, "\x1b[0;1;38;2;216;222;233m"), (.Palette, "\x1b[0;1;38;5;254m"), (.Basic, "\x1b[0;1;97m"), (.None, "\x1b[0;1m"),
+    ]
+    for c in cases {
+        let out = std.bytes.Bytes.new()
+        Theme.named("nord", c.0)?.push_look(mut out, Look { bold: true })
+        std.test.assert_eq("${c.0}", out.to_str()?, c.1)
+    }
+}
+
+/// An app over three files, 100 columns by 11 rows.
+priv fn app_over(move options: Options) -> App fails { UnknownTheme } {
+    let app = App.new(options, Theme.named("nord", .None)?)
+    app.width = 100
+    app.height = 11
+    app
+}
+
+priv fn three_functions() -> Index {
+    index_of([("a.go", "func Alpha() {}"), ("b.go", "func Beta() {}"), ("c.go", "func Gamma() {}")])
+}
+
+test "typing filters after the debounce, and j and k are letters" {
+    let app = app_over(Options { debounce_ms: 1 })?
+    app.on_found(three_functions(), 0)
+    assert app.count() == 3
+    assert app.press(.Char('j'), 5) == .Nothing && app.press(.Char('k'), 6) == .Nothing
+    assert app.field.text() == "jk" && app.filter_due == .Some(1_000_006)
+    let _ = app.press(.Ctrl('w'), 7)
+    let _ = app.press(.Char('b'), 7)
+    provide { std.tasks.PoolTasks } { app.filter() }
+    assert app.count() == 1 && app.place(0) == .Some(Place { path: "b.go", line: 7, column: 3 })
+}
+
+test "the cursor moves within the results" {
+    let app = app_over(Options {})?
+    app.on_found(three_functions(), 0)
+    let _ = app.press(.Up, 0)
+    assert app.cursor == 0
+    let _ = app.press(.End, 0)
+    assert app.cursor == 2
+    let _ = app.press(.Down, 0)
+    assert app.cursor == 2
+    let _ = app.press(.PageUp, 0)
+    assert app.cursor == 0
+}
+
+test "keys ask for files to be opened and places to be copied" {
+    let app = app_over(Options { root: "/repo" })?
+    assert app.press(.Enter, 0) == .Nothing
+    app.on_found(three_functions(), 0)
+    let _ = app.press(.Down, 0)
+    assert app.press(.Enter, 0) == .Open { file: "/repo/b.go", line: 7, column: 3 }
+    assert app.press(.Ctrl(' '), 0) == .Copy("b.go:7:3")
+    assert app.press(.Escape, 0) == .Quit
+}
+
+test "Enter opens what was typed, even before the debounce" {
+    let app = app_over(Options { root: "/repo" })?
+    app.on_found(three_functions(), 0)
+    for c in "Gamma".chars() { let _ = app.press(.Char(c), 0) }
+    provide { std.tasks.PoolTasks } { assert app.handle(.Enter, 0) == .Open { file: "/repo/c.go", line: 7, column: 3 } }
+}
+
+test "results do not depend on how fast the query was typed" {
+    provide { std.tasks.PoolTasks } {
+        let app = app_over(Options {})?
+        app.on_found(index_of([("z.go", "func Z() {} // axxxxxxxxxxxbc")]), 0)
+        let _ = app.press(.Paste("ab"), 0)
+        app.filter()
+        let _ = app.press(.Char('c'), 0)
+        app.filter()
+        assert app.count() == 1
+    }
+}
+
+test "highlighting ahead stops at the cache size" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        let rows: Vec<(str, str)> = []
+        for i in 0u64..20u64 {
+            std.sys.write_text("/repo/$i.go", "1\n2\n3\n4\n5\n6\nfunc A() {}\n")?
+            rows.push(("$i.go", "func A() {}"))
+        }
+        let app = app_over(Options { root: "/repo", cache_size: 3 })?
+        app.on_found(index_of(rows), 0)
+        let turns: u64 = 0
+        while app.highlight_ahead() { turns += 1 }
+        assert turns == 3
+    }
+}
+
+test "a UTF-16 file is readable in the preview" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.Fs.write("/repo/a.go", b"\xff\xfeh\x00i\x00")?
+        let app = app_over(Options { root: "/repo" })?
+        app.on_found(index_of([("a.go", "func A() {}")]), 0)
+        let .Some(p) = app.preview(5, 40) else { fail std.sys.io(.NotFound, "preview") }
+        assert glyph_text(p.lines[0]) == "hi"
+    }
+}
+
+test "the cached index stays on screen until the fresh scan is complete" {
+    let app = App.new(Options {}, Theme.named("nord", .None)?)
+    app.on_cached(three_functions(), 0)
+    assert app.count() == 3 && app.status == "using cached index (3 symbols)"
+    app.on_found(index_of([("d.go", "func D() {}")]), 0)
+    assert app.index.items.len() == 3
+    app.on_finished(.None, 0, 0)
+    provide { std.tasks.PoolTasks } { app.filter() }
+    assert app.count() == 1 && app.status == "index refreshed (1 symbols)"
+}
+
+test "a choice waits until the last scan's index is known to be whole" {
+    let app = App.new(Options {}, Theme.named("nord", .None)?)
+    app.is_loading = true
+    app.on_cached(three_functions(), 0)
+    assert app.admit([.Char('a'), .Down]) == [.Char('a'), .Down]
+    assert app.admit([.Down, .Enter, .Up]) == [.Down] && app.admit([]) == []
+    app.is_loading = false
+    assert app.admit([.Tab]) == [.Enter, .Up, .Tab] && app.admit([]) == []
+
+    app.is_loading = true
+    assert app.admit([.Ctrl(' '), .Up, .Escape, .Up]) == [.Escape] && app.admit([]) == []
+    assert app.admit([.Enter]) == []
+    app.on_cache_refused(0)
+    assert app.admit([.Up]) == [.Up]
+}
+
+test "a choice made early opens the best match of the whole index" {
+    let app = App.new(Options { root: "/repo" }, Theme.named("nord", .None)?)
+    app.is_loading = true
+    app.on_cached(index_of([("z.go", "func Z() {} // Beta")]), 0)
+    provide { std.tasks.PoolTasks } {
+        for key in app.admit([.Char('B'), .Char('e'), .Char('t'), .Char('a'), .Enter]) { let _ = app.handle(key, 0) }
+        app.filter()
+        app.on_cached(index_of([("b.go", "func Beta() {}")]), 0)
+        app.is_loading = false
+        let keys = app.admit([])
+        assert keys == [.Enter] && app.handle(keys[0], 0) == .Open { file: "/repo/b.go", line: 7, column: 3 }
+    }
+}
+
+test "without colours the selection is still visible" {
+    let t = Theme.named("nord", .None)?
+    let plain = std.bytes.Bytes.new()
+    let selected = std.bytes.Bytes.new()
+    t.push_look(mut plain, Look {})
+    t.push_look(mut selected, Look { background: .Some(.SelectionBackground) })
+    assert plain.view_of().eq("\x1b[0m") && selected.view_of().eq("\x1b[0;7m")
+}
+
+test "a damaged cache leaves nothing behind" {
+    let app = App.new(Options {}, Theme.named("nord", .None)?)
+    app.on_cached(three_functions(), 0)
+    let _ = app.press(.End, 0)
+    app.on_cache_refused(0)
+    assert app.cursor == 0 && app.offset == 0
+    provide { std.tasks.PoolTasks } { app.filter() }
+    assert app.count() == 0 && app.status == ""
+    app.on_found(index_of([("d.go", "func D() {}")]), 0)
+    assert app.count() == 1
+}
+
+test "the selection stays put when more results arrive" {
+    let app = app_over(Options { debounce_ms: 0 })?
+    app.on_found(index_of([("a.go", "func Beta() {}"), ("b.go", "func Bet() {}")]), 0)
+    let _ = app.press(.Char('b'), 0)
+    provide { std.tasks.PoolTasks } {
+        app.filter()
+        let _ = app.press(.Down, 0)
+        let before = app.place(app.cursor)
+        app.on_found(index_of([("c.go", "type B int")]), 0)
+        app.filter()
+        assert app.count() == 3 && app.place(app.cursor) == before
+    }
+}
+
+/// What a row shows, without its escape codes and trailing blanks.
+priv fn shown_text(row: Row) -> str {
+    let out = ""
+    let skipping = false
+    for c in (row.bytes.to_str() ?? "").chars() {
+        if c == 0x1b { skipping = true }
+        if !skipping { out.push_char(c) }
+        if c == 'm' { skipping = false }
+    }
+    out.trim_end()
+}
+
+test "the screen shows results beside a preview" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/a.go", "package a\n\n\n\n\n\nfunc Alpha() {}\n")?
+        let app = app_over(Options { root: "/repo" })?
+        app.on_found(three_functions(), 0)
+        app.on_finished(.None, 0, 0)
+        let rows = [shown_text(row) for row in app.draw()]
+        assert rows.len() == 11
+        assert rows[0] == " query>"
+        assert rows[1] == "done | candidates 3 | visible 3"
+        assert rows[2].starts_with("a.go:7:3 ") && rows[2].ends_with(" preview  a.go")
+        assert rows[3].starts_with("func Alpha() {} ") && rows[3].ends_with("     2")
+        assert rows[8].ends_with("     7 func Alpha() {}")
+        assert rows[10] == HELP
+    }
+}
+
+/// A console key press of UTF-16 unit `unit`.
+priv fn key_record(unit: u32, key: u32, control: u32) -> std.sys.WinInputRecord {
+    std.sys.WinInputRecord { event_type: 1, pad: 0, d0: 1, d1: 1 | (key << 16), d2: unit << 16, d3: control }
+}
+
+test "Windows console records become the bytes other terminals send" {
+    let c = Console.default()
+    let out = std.bytes.Bytes.new()
+    let released = std.sys.WinInputRecord { d0: 0, ..key_record('x', 0, 0) }
+    let twice = std.sys.WinInputRecord { d1: 2, ..key_record('b', 0, 0) }
+    c.decode([key_record('a', 0, 0), released, twice, key_record(0xd83d, 0, 0), key_record(0xde00, 0, 0), key_record(0, 0x20, 8), key_record(0, 0x10, 0x10), key_record(0, 0x11, 0x18), key_record(0, 0x32, 0x18)], mut out)
+    assert out.view_of().eq(b"abb\xf0\x9f\x98\x80\x00\x00")
+
+    let keys = [key_record(0, 0x28, 0), key_record(0, 0x22, 0), key_record(0, 0x24, 0), key_record(0, 0x0d, 0), key_record(0, 0x1b, 0)]
+    out.clear()
+    c.decode(keys, mut out)
+    assert take_keys(mut out, true) == [.Down, .PageDown, .Home, .Enter, .Escape]
+}

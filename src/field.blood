@@ -1,0 +1,97 @@
+/// The one-line text field the query is typed into.
+namespace snav
+
+priv const MAX_CHARS: u64 = 256
+
+pub struct Field {
+    pub chars: Vec<u32>,
+    /// The character the cursor is on; `chars.len()` past the last.
+    pub cursor: u64,
+    /// The first character shown when the text is wider than the field.
+    priv scroll: u64,
+}
+
+pub fn Field.new() -> Field { Field { chars: [], cursor: 0, scroll: 0 } }
+
+pub fn Field.text(f: Field) -> str {
+    let out = std.text.with_capacity(f.chars.len())
+    for c in f.chars { out.push_scalar(c) }
+    out
+}
+
+pub fn Field.insert(mut f: Field, c: u32) {
+    if f.chars.len() >= MAX_CHARS { return }
+    let tail = [t for t in f.chars[f.cursor..]]
+    f.chars.truncate(f.cursor)
+    f.chars.push(c)
+    f.chars.append_move(move tail)
+    f.cursor += 1
+}
+
+priv fn Field.remove(mut f: Field, from: u64, to: u64) {
+    let tail = [c for c in f.chars[to..]]
+    f.chars.truncate(from)
+    f.chars.append_move(move tail)
+    f.cursor = from
+}
+
+priv fn Field.is_space(f: Field, i: u64) -> bool { is_space_char(f.chars[i], true) }
+
+priv fn Field.word_left(f: Field) -> u64 {
+    let i = f.cursor
+    while i > 0 && f.is_space(i - 1) { i -= 1 }
+    while i > 0 && !f.is_space(i - 1) { i -= 1 }
+    i
+}
+
+priv fn Field.word_right(f: Field) -> u64 {
+    let i = f.cursor
+    while i < f.chars.len() && f.is_space(i) { i += 1 }
+    while i < f.chars.len() && !f.is_space(i) { i += 1 }
+    i
+}
+
+/// Applies an editing key; other keys do nothing.
+pub fn Field.press(mut f: Field, key: KeyPress) {
+    match key {
+        .Char(c) => f.insert(c),
+        .Paste(text) => for ch in text.chars() {
+            let c: u32 = ch
+            f.insert(if c < 0x20 || c == 0x7f { ' ' } else { c })
+        },
+        .Backspace => if f.cursor > 0 { f.remove(f.cursor - 1, f.cursor) },
+        .Delete => if f.cursor < f.chars.len() { f.remove(f.cursor, f.cursor + 1) },
+        .Left | .Ctrl('b') => if f.cursor > 0 { f.cursor -= 1 },
+        .Right | .Ctrl('f') => if f.cursor < f.chars.len() { f.cursor += 1 },
+        .Ctrl('a') => f.cursor = 0,
+        .Ctrl('e') => f.cursor = f.chars.len(),
+        .Ctrl('k') => f.remove(f.cursor, f.chars.len()),
+        .Ctrl('w') | .Alt(0x7f) => f.remove(f.word_left(), f.cursor),
+        .Alt('d') => {
+            let end = f.word_right()
+            f.remove(f.cursor, end)
+        },
+        .WordLeft | .Alt('b') => f.cursor = f.word_left(),
+        .WordRight | .Alt('f') => f.cursor = f.word_right(),
+        _ => (),
+    }
+}
+
+/// Scrolls so the cursor is inside `width` cells; returns the characters to show.
+pub fn Field.visible(mut f: Field, width: u64) -> (u64, u64) {
+    if f.cursor < f.scroll { f.scroll = f.cursor }
+    let used: u64 = 0
+    for i in f.scroll..f.cursor { used += f.cell_width(i) }
+    while used > width {
+        used -= f.cell_width(f.scroll)
+        f.scroll += 1
+    }
+    let end = f.cursor
+    while end < f.chars.len() && used + f.cell_width(end) <= width {
+        used += f.cell_width(end)
+        end += 1
+    }
+    (f.scroll, end)
+}
+
+priv fn Field.cell_width(f: Field, i: u64) -> u64 { std.text.char_width(std.text.Char(f.chars[i])) }

@@ -1,0 +1,128 @@
+/// Turning the bytes a terminal sends into keys.
+namespace snav
+
+@derive(Eq, Show)
+pub enum KeyPress {
+    Char { c: u32 },
+    /// A letter pressed with Ctrl, in lowercase; `' '` for Ctrl-Space.
+    Ctrl { c: u8 },
+    Alt { c: u8 },
+    Paste { text: str },
+    Enter,
+    Tab,
+    Escape,
+    Backspace,
+    Delete,
+    Up,
+    Down,
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Unknown,
+}
+
+priv const PASTE_BEGIN: str = "\x1b[200~"
+/// Bytes of an unfinished paste to keep; the query takes far fewer.
+priv const MAX_PASTE: u64 = 65_536
+priv const PASTE_END: str = "\x1b[201~"
+
+/// The key a finished escape sequence means. `body` is what follows `ESC [` or `ESC O`.
+priv fn sequence_key(body: [u8]) -> KeyPress {
+    let last = body[body.len - 1]
+    let has_modifier = std.bytes.find_byte(body, 0, body.len, ';') < body.len
+    match last {
+        'A' => .Up,
+        'B' => .Down,
+        'C' => if has_modifier { .WordRight } else { .Right },
+        'D' => if has_modifier { .WordLeft } else { .Left },
+        'H' => .Home,
+        'F' => .End,
+        '~' => match body[0] {
+            '1' | '7' => if body.len == 2 { .Home } else { .Unknown },
+            '4' | '8' => if body.len == 2 { .End } else { .Unknown },
+            '3' => .Delete,
+            '5' => .PageUp,
+            '6' => .PageDown,
+            _ => .Unknown,
+        },
+        _ => .Unknown,
+    }
+}
+
+/// The key at the start of `b` and its length, or `.None` when more bytes are needed.
+priv fn key_at(b: [u8]) -> Option<(KeyPress, u64)> {
+    let first = b[0]
+    if first == 0x1b {
+        if b.len == 1 { return .None }
+        if std.bytes.starts_with(b, PASTE_BEGIN) {
+            let from = PASTE_BEGIN.len()
+            let end = std.bytes.find(b, from, b.len, PASTE_END)
+            if end == b.len { return .None }
+            return .Some((.Paste(std.text.from_utf8_lossy(b[from..end])), end + PASTE_END.len()))
+        }
+        if b[1] == '[' || b[1] == 'O' {
+            let i: u64 = 2
+            while i < b.len && !(b[i] >= 0x40 && b[i] <= 0x7e) { i += 1 }
+            if i == b.len { return .None }
+            return .Some((sequence_key(b[2..i + 1]), i + 1))
+        }
+        if b[1] == 0x1b { return .Some((.Escape, 1)) }
+        if b[1] == 0x7f || b[1] == 0x08 { return .Some((.Alt(0x7f), 2)) }
+        return .Some((if b[1] < 0x80 { .Alt(b[1]) } else { .Unknown }, 2))
+    }
+    if first < 0x20 {
+        return .Some((match first {
+            0 => .Ctrl(' '),
+            '\t' => .Tab,
+            '\r' => .Enter,
+            8 => .Backspace,
+            _ => .Ctrl(first + 0x60),
+        }, 1))
+    }
+    if first == 0x7f { return .Some((.Backspace, 1)) }
+    if first >= 0xc0 {
+        let want: u64 = if first >= 0xf0 { 4 } else if first >= 0xe0 { 3 } else { 2 }
+        if b.len < want { return .None }
+    }
+    let (c, len) = char_at(b, 0)
+    .Some((if is_scalar(c) { .Char(c) } else { .Unknown }, len))
+}
+
+/// Whether `input` begins with a paste whose end has not arrived.
+pub fn in_paste(input: std.bytes.Bytes) -> bool { std.bytes.starts_with(input, PASTE_BEGIN) }
+
+/// Drops the middle of a paste too long to matter, keeping its end mark recognizable.
+pub fn trim_paste(mut input: std.bytes.Bytes) {
+    let n = input.len()
+    if !in_paste(input) || n <= MAX_PASTE { return }
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(input.view_of()[..MAX_PASTE / 2])
+    kept.push_bytes(input.view_of()[n - PASTE_END.len()..])
+    input = kept
+}
+
+/// Takes every complete key off the front of `input`. With `flush`, no more bytes are coming, so a
+/// lone `ESC` is the Escape key, a paste ends where it is, and any other unfinished sequence is dropped.
+pub fn take_keys(mut input: std.bytes.Bytes, flush: bool) -> Vec<KeyPress> {
+    let out: Vec<KeyPress> = []
+    while !input.is_empty() {
+        match key_at(input.view_of()) {
+            .Some(found) => {
+                out.push(found.0.clone())
+                input.consume(found.1)
+            },
+            .None => {
+                if !flush { break }
+                if in_paste(input) { out.push(.Paste(std.text.from_utf8_lossy(input.view_of()[PASTE_BEGIN.len()..]))) }
+                if input.len() == 1 && input.view_of()[0] == 0x1b { out.push(.Escape) }
+                input.clear()
+            },
+        }
+    }
+    out
+}

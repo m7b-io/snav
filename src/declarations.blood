@@ -1,0 +1,249 @@
+/// The two line patterns a default scan looks for. `DECLARATION_PATTERN` and `CONFIG_PATTERN` are
+/// their definitions; `is_declaration` and `is_config_entry` are hand-written equivalents, because
+/// a scan runs them on every line of a repository.
+namespace snav
+
+pub const DECLARATION_PATTERN: str = r#"^(?:\s*(?:(?:export|default|async|public|private|protected|internal|abstract|final|sealed|partial|static|inline|open|override|readonly|extern|unsafe|suspend|data|pub(?:\([^)]*\))?)\s+)*(?:func|function|type|typealias|var|const|class|interface|enum|record|def|fn|fun|struct|impl|trait|module|mod|let|object|protocol|extension|namespace|test)\b|\s*(?:(?:public|private|protected|internal|static|final|abstract|virtual|override|async|extern|unsafe|sealed|partial|readonly|synchronized|native|strictfp)\s+)+(?:[A-Za-z_][A-Za-z0-9_<>,.?\[\]]*\s+)+[A-Za-z_][A-Za-z0-9_]*\s*\()"#
+
+pub const CONFIG_PATTERN: str = r#"^\s*(?:\[\[[A-Za-z0-9_.:-]+\]\]\s*$|\[[A-Za-z0-9_.:-]+\]\s*$|"(?:\\.|[^"\\])+"\s*:|'[^']+'\s*:|-\s*(?:"(?:\\.|[^"\\])+"|'[^']+'|[A-Za-z0-9_.-]+)\s*:|(?:export\s+)?[A-Za-z0-9_.-]+\s*(?::|=)|[A-Za-z0-9_.-]+(?:\s+"(?:\\.|[^"\\])+"){0,2}\s*\{|<\s*[A-Za-z_][A-Za-z0-9_.:-]*(?:\s|>|/>))"#
+
+/// How a word at the start of a line can take part in a declaration.
+@derive(Copy, Eq)
+priv struct Role {
+    /// Introduces a declaration by itself (`func`, `class`).
+    keyword: bool = false,
+    /// May precede such a keyword (`export`, `pub`).
+    modifier: bool = false,
+    /// May precede a C-style method: `public static void main(`.
+    method_modifier: bool = false,
+}
+
+priv const NO_ROLE: Role = Role {}
+priv const KEYWORD: Role = Role { keyword: true }
+priv const MODIFIER: Role = Role { modifier: true }
+priv const METHOD_MODIFIER: Role = Role { method_modifier: true }
+priv const EITHER_MODIFIER: Role = Role { modifier: true, method_modifier: true }
+
+@inline
+priv fn role_of(word: [u8]) -> Role {
+    if word.len < 2 || word.len > 12 { return NO_ROLE }
+    // The first letter rules out nearly every line without a comparison.
+    match word[0] {
+        'a' => if word.eq("async") || word.eq("abstract") { EITHER_MODIFIER } else { NO_ROLE },
+        'c' => if word.eq("const") || word.eq("class") { KEYWORD } else { NO_ROLE },
+        'd' => if word.eq("def") { KEYWORD } else if word.eq("data") || word.eq("default") { MODIFIER } else { NO_ROLE },
+        'e' => if word.eq("enum") || word.eq("extension") { KEYWORD } else if word.eq("export") { MODIFIER } else if word.eq("extern") { EITHER_MODIFIER } else { NO_ROLE },
+        'f' => if word.eq("func") || word.eq("function") || word.eq("fn") || word.eq("fun") { KEYWORD } else if word.eq("final") { EITHER_MODIFIER } else { NO_ROLE },
+        'i' => if word.eq("impl") || word.eq("interface") { KEYWORD } else if word.eq("internal") { EITHER_MODIFIER } else if word.eq("inline") { MODIFIER } else { NO_ROLE },
+        'l' => if word.eq("let") { KEYWORD } else { NO_ROLE },
+        'm' => if word.eq("module") || word.eq("mod") { KEYWORD } else { NO_ROLE },
+        'n' => if word.eq("namespace") { KEYWORD } else if word.eq("native") { METHOD_MODIFIER } else { NO_ROLE },
+        'o' => if word.eq("object") { KEYWORD } else if word.eq("override") { EITHER_MODIFIER } else if word.eq("open") { MODIFIER } else { NO_ROLE },
+        'p' => if word.eq("pub") { MODIFIER } else if word.eq("public") || word.eq("private") || word.eq("protected") || word.eq("partial") { EITHER_MODIFIER } else if word.eq("protocol") { KEYWORD } else { NO_ROLE },
+        'r' => if word.eq("record") { KEYWORD } else if word.eq("readonly") { EITHER_MODIFIER } else { NO_ROLE },
+        's' => if word.eq("static") || word.eq("sealed") { EITHER_MODIFIER } else if word.eq("struct") { KEYWORD } else if word.eq("suspend") { MODIFIER } else if word.eq("synchronized") || word.eq("strictfp") { METHOD_MODIFIER } else { NO_ROLE },
+        't' => if word.eq("type") || word.eq("test") || word.eq("trait") || word.eq("typealias") { KEYWORD } else { NO_ROLE },
+        'u' => if word.eq("unsafe") { EITHER_MODIFIER } else { NO_ROLE },
+        'v' => if word.eq("var") { KEYWORD } else if word.eq("virtual") { METHOD_MODIFIER } else { NO_ROLE },
+        _ => NO_ROLE,
+    }
+}
+
+/// Whether a word `role_of` knows can start with `b`.
+@inline
+priv fn can_begin(b: u8) -> bool {
+    // Bits for the letters `acdefilmnoprstuv`.
+    b >= 'a' && b <= 'z' && ((0x3ef93du32 >> (b - 'a').to_u32()) & 1) == 1
+}
+
+/// The offset of the first non-space character at or after `at`.
+@inline
+pub fn skip_space(line: [u8], at: u64) -> u64 {
+    let i = at
+    while i < line.len && line[i] == ' ' { i += 1 }
+    while i < line.len {
+        let b = line[i]
+        if b < 0x80 {
+            if !(b == ' ' || (b >= 9 && b <= 13)) { break }
+            i += 1
+        } else {
+            let (c, len) = char_at(line, i)
+            if !is_space_char(c, true) { break }
+            i += len
+        }
+    }
+    i
+}
+
+/// The end of the run of ASCII word characters at `at`.
+@inline
+priv fn word_end(line: [u8], at: u64) -> u64 {
+    let i = at
+    while i < line.len && (std.text.is_ascii_alnum(line[i]) || line[i] == '_') { i += 1 }
+    i
+}
+
+/// Whether a word that ends at `at` ends there for Unicode text too.
+priv fn is_word_edge(line: [u8], at: u64) -> bool {
+    at >= line.len || line[at] < 0x80 || !is_word_char(char_at(line, at).0, true)
+}
+
+priv fn is_type_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '<' || b == '>' || b == ',' || b == '.' || b == '?' || b == '[' || b == ']'
+}
+
+priv fn starts_name(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' }
+
+/// Whether `line` matches `DECLARATION_PATTERN`.
+pub fn is_declaration(line: [u8]) -> bool {
+    let from = skip_space(line, 0)
+    if from == line.len || !can_begin(line[from]) { return false }
+    let at = from
+    loop {
+        let end = word_end(line, at)
+        if end == at { return false }
+        let role = role_of(line[at..end])
+        if role.keyword { return is_word_edge(line, end) }
+        if !role.modifier {
+            // Nearly every line that gets this far ends here, at its first word.
+            if at == from && !role.method_modifier { return false }
+            break
+        }
+        let next = end
+        if line[at..end].eq("pub") && end < line.len && line[end] == '(' {
+            let close = std.bytes.find_byte(line, end, line.len, ')')
+            if close == line.len || !std.bytes.is_valid_utf8(line[end..close]) { break }
+            next = close + 1
+        }
+        at = skip_space(line, next)
+        if at == next { break }
+    }
+    is_method(line, from)
+}
+
+/// Whether `line` declares a method from `from` on: a modifier, at least one more word or type,
+/// then a name and `(`.
+priv fn is_method(line: [u8], from: u64) -> bool {
+    let end = word_end(line, from)
+    if end == from || !role_of(line[from..end]).method_modifier { return false }
+    let at = skip_space(line, end)
+    if at == end { return false }
+    let words: u64 = 1
+    while at < line.len && starts_name(line[at]) {
+        let name_end = word_end(line, at)
+        if words >= 2 {
+            let paren = skip_space(line, name_end)
+            if paren < line.len && line[paren] == '(' { return true }
+        }
+        let type_end = name_end
+        while type_end < line.len && is_type_byte(line[type_end]) { type_end += 1 }
+        at = skip_space(line, type_end)
+        if at == type_end { return false }
+        words += 1
+    }
+    false
+}
+
+priv fn is_key_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-' }
+
+priv fn key_end(line: [u8], at: u64) -> u64 {
+    let i = at
+    while i < line.len && is_key_byte(line[i]) { i += 1 }
+    i
+}
+
+/// The offset past a non-empty quoted string at `at`. Only double quotes know escapes.
+priv fn quoted_end(line: [u8], at: u64) -> Option<u64> {
+    if at >= line.len { return .None }
+    let quote = line[at]
+    let i = at + 1
+    while i < line.len && line[i] != quote {
+        if quote == '"' && line[i] == '\\' {
+            i += 1
+            if i >= line.len { return .None }
+        }
+        i += char_at(line, i).1
+    }
+    if i >= line.len || i == at + 1 || !std.bytes.is_valid_utf8(line[at..i]) { return .None }
+    .Some(i + 1)
+}
+
+priv fn next_is(line: [u8], at: u64, a: u8, b: u8) -> bool {
+    let i = skip_space(line, at)
+    i < line.len && (line[i] == a || line[i] == b)
+}
+
+/// Whether `line` matches `CONFIG_PATTERN`.
+pub fn is_config_entry(line: [u8]) -> bool {
+    let at = skip_space(line, 0)
+    if at >= line.len { return false }
+    match line[at] {
+        '[' => is_section(line, at),
+        '"' | '\'' => match quoted_end(line, at) {
+            .Some(end) => next_is(line, end, ':', ':'),
+            .None => false,
+        },
+        '<' => is_open_tag(line, at),
+        '-' => is_list_key(line, at + 1) || is_plain_key(line, at),
+        _ => is_plain_key(line, at),
+    }
+}
+
+/// `[name]` or `[[name]]` alone on its line.
+priv fn is_section(line: [u8], at: u64) -> bool {
+    let double = at + 1 < line.len && line[at + 1] == '['
+    let from = if double { at + 2 } else { at + 1 }
+    let end = from
+    while end < line.len && (is_key_byte(line[end]) || line[end] == ':') { end += 1 }
+    if end == from { return false }
+    let closers: u64 = if double { 2 } else { 1 }
+    for i in 0..closers {
+        if end + i >= line.len || line[end + i] != ']' { return false }
+    }
+    skip_space(line, end + closers) == line.len
+}
+
+priv fn is_open_tag(line: [u8], at: u64) -> bool {
+    let from = skip_space(line, at + 1)
+    if from >= line.len || !starts_name(line[from]) { return false }
+    let end = from
+    while end < line.len && (is_key_byte(line[end]) || line[end] == ':') { end += 1 }
+    if end >= line.len { return false }
+    line[end] == '>' || (line[end] == '/' && end + 1 < line.len && line[end + 1] == '>') || skip_space(line, end) > end
+}
+
+/// A key after a YAML list dash.
+priv fn is_list_key(line: [u8], from: u64) -> bool {
+    let at = skip_space(line, from)
+    if at >= line.len { return false }
+    if line[at] == '"' || line[at] == '\'' {
+        return match quoted_end(line, at) {
+            .Some(end) => next_is(line, end, ':', ':'),
+            .None => false,
+        }
+    }
+    let end = key_end(line, at)
+    end > at && next_is(line, end, ':', ':')
+}
+
+/// `key:`, `key =`, `export key=`, or an HCL block header.
+priv fn is_plain_key(line: [u8], at: u64) -> bool {
+    let end = key_end(line, at)
+    if end == at { return false }
+    if next_is(line, end, ':', '=') { return true }
+    let next = skip_space(line, end)
+    if line[at..end].eq("export") && next > end {
+        let exported = key_end(line, next)
+        if exported > next && next_is(line, exported, ':', '=') { return true }
+    }
+    let label_from = end
+    for _ in 0u64..3u64 {
+        let i = skip_space(line, label_from)
+        if i >= line.len { return false }
+        if line[i] == '{' { return true }
+        if line[i] != '"' || i == label_from { return false }
+        let .Some(label_end) = quoted_end(line, i) else { return false }
+        label_from = label_end
+    }
+    false
+}
