@@ -22,7 +22,7 @@ Every file is in `namespace snav`.
 - Colour: `lang` (which language), `highlight` (the lexer), `theme` and `theme_data`.
 - Interface: `app` (state and keys), `view` (drawing), `text` (cells), `field` (the query), `keys` (decoding input), `screen` (the terminal), `console` (the Windows one).
 - Program: `main`, `options`, `actions` (editor and clipboard), `clipboard` (the Windows one), `update`.
-- `tools/clang`: the linker driver Blood uses. `tools/release-build`: release archives; Windows is cross-built on Linux.
+- `tools/clang`: the linker driver Blood uses; it adds `tools/intel-stat.c` to programs for Intel Macs. `tools/release-build`: release archives; Windows is cross-built on Linux.
 - `bin/`, `dist/`, `.blood/`: build output, not tracked.
 
 ## Commands (repo root)

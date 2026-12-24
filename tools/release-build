@@ -78,6 +78,16 @@ XML
     -lapi-ms-win-core-synch-l1-2-0 -lbcrypt -lws2_32 -luser32
 }
 
+# finds_symbols SNAV: whether it finds the one symbol in a directory, in a terminal of its own
+finds_symbols() {
+  mkdir -p "$work/sample"
+  echo 'func Sample() {}' >"$work/sample/a.go"
+  # Escape quits, but is lost while snav starts.
+  while sleep 1 && printf '\033' 2>/dev/null; do :; done |
+    HOME="$work" script -q "$work/screen" "$1" --root "$work/sample" >/dev/null || true
+  grep -aq 'candidates 1 ' "$work/screen"
+}
+
 for target in "$@"; do
   out="$work/out-$target"
   mkdir -p "$out"
@@ -93,8 +103,9 @@ for target in "$@"; do
       sysroot="$(linux_sysroot aarch64 arm64 384ea029e3694baac696d3993d93246f9a4b3741c493697e1ceb7256d8820748 64b8ebc7182a69aa9525df6eab5e7eb849b947e350d821549f8a8a3e9b19e5ba)"
       BLOOD_MUSL_SYSROOT="$sysroot" blood build --target aarch64-unknown-linux-musl --lto thin -o "$out/snav"
       ;;
-    darwin-amd64) blood build --target x86_64-apple-darwin -o "$out/snav" ;;
-    darwin-arm64) blood build --target aarch64-apple-darwin -o "$out/snav" ;;
+    # Blood's code for Intel Macs refers to other object files in a way Mach-O cannot express. Full LTO makes it one.
+    darwin-amd64) MACOSX_DEPLOYMENT_TARGET=11.0 blood build --target x86_64-apple-darwin --lto full -o "$out/snav" ;;
+    darwin-arm64) MACOSX_DEPLOYMENT_TARGET=11.0 blood build --target aarch64-apple-darwin -o "$out/snav" ;;
     *) echo "unknown target: $target" >&2; exit 2 ;;
   esac
 
@@ -107,6 +118,17 @@ for target in "$@"; do
         --key "$MACOS_NOTARY_KEY" --key-id "$MACOS_NOTARY_KEY_ID" --issuer "$MACOS_NOTARY_ISSUER_ID" >"$work/notary.json"
       cat "$work/notary.json"
       [ "$(plutil -extract status raw -o - "$work/notary.json")" = "Accepted" ] || { echo "notarization was not accepted" >&2; exit 1; }
+    fi
+  fi
+
+  if [[ "$target" == darwin-* ]]; then
+    arch="${target#darwin-}"
+    if ! arch "-${arch/amd64/x86_64}" /usr/bin/true 2>/dev/null; then
+      echo "this Mac cannot run $target programs: snav is not tried" >&2
+    elif ! finds_symbols "$out/snav"; then
+      cat "$work/screen" >&2
+      echo "snav does not work on $target" >&2
+      exit 1
     fi
   fi
 
