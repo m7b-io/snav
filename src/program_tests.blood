@@ -72,6 +72,13 @@ test "opening reports what the editor said" {
     }
 }
 
+test "what a program prints comes back when asked for, as from a clipboard" {
+    provide { std.sys.Host } {
+        assert run_quietly(["cat"], "a.go:3:1 é\n", true)? == "a.go:3:1 é\n"
+        assert run_quietly(["cat"], "a.go:3:1 é\n", false)? == ""
+    }
+}
+
 test "update installs over the real executable, not a link to it" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("snav")?

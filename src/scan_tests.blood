@@ -175,7 +175,7 @@ test "files are listed by their whole path, also where a directory's name begins
         defer { let _ = try dir.close() }
         let root = dir.path().clone()
         let sources: Vec<str> = [
-            "a.go", "a/b.go", "a/b/c.go", "a/b-c.go", "a/b0/x.go", "a-b/x.go", "a+/x.go", "a0.go", "a!/z.go", "A/a.go", "é/x.go", "é.go",
+            "a.go", "a/b.go", "a/b/c.go", "a/b-c.go", "a/b0/x.go", "a-b/x.go", "a+/x.go", "a0.go", "a!/z.go", "B/a.go", "é/x.go", "é.go",
             "a/b/c/d/e.go", "a/b.c/x.go", "z/z.go",
         ]
         for i in 0u64..40u64 { sources.push("a/many$i.go") }

@@ -42,10 +42,10 @@ priv fn windows_command(argv: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys
 /// Runs `argv` away from the terminal, giving it `input`; answers what it printed, if `capture`.
 /// Without `capture` it gets no pipe to hold open: `wl-copy` and editors leave a process behind,
 /// and waiting for that one to close its output would hang.
-priv fn run_quietly(argv: Vec<str>, input: str, capture: bool) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refusal } {
+pub fn run_quietly(argv: Vec<str>, input: str, capture: bool) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Refusal } {
     let program = argv[0].clone()
     let command = std.sys.argv_command(if std.os.target() is .Windows { windows_command(argv)? } else { argv.clone() })
-    if !capture { command.stdout = .Null }
+    command.stdout = if capture { .Capture } else { .Null }
     command.stderr = .Null
     try {
         let child = std.sys.spawn_stdin(command)?
