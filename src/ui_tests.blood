@@ -53,6 +53,37 @@ test "a split paste keeps its carriage return out of the keys" {
     }
 }
 
+test "a control key ends an unfinished sequence and keeps its own meaning" {
+    for start in ["\x1b[", "\x1bO", "\x1b[1;5", "\x1b[20", "\x1b[200", "\x1b[?25"] {
+        let bytes = std.bytes.of_str("$start\x1b[200~Find\r\x1b[201~\r")
+        for split in 0u64..bytes.len() {
+            let input = std.bytes.Bytes.new()
+            input.push_bytes(bytes.view_of()[..split])
+            let keys = take_keys(mut input, false)
+            input.push_bytes(bytes.view_of()[split..])
+            keys.append_move(take_keys(mut input, false))
+            assert keys == [.Unknown, .Paste("Find\r"), .Enter]
+        }
+        for split in start.len()..bytes.len() {
+            // A pause right after ESC makes it the Escape key.
+            if split == start.len() + 1 { continue }
+            let input = std.bytes.Bytes.new()
+            input.push_bytes(bytes.view_of()[..split])
+            let keys = take_keys(mut input, true)
+            input.push_bytes(bytes.view_of()[split..])
+            keys.append_move(take_keys(mut input, false))
+            let known: Vec<KeyPress> = []
+            for k in keys { if !(k is .Unknown) { known.push(k.clone()) } }
+            assert known == [.Paste("Find\r"), .Enter]
+        }
+        let input = std.bytes.Bytes.new()
+        input.push_str("$start\r$start\x03$start\x7f$start\x1b[B$start\x1bb$start\x1b")
+        assert take_keys(mut input, true) == [
+            .Unknown, .Enter, .Unknown, .Ctrl('c'), .Unknown, .Backspace, .Unknown, .Down, .Unknown, .Alt('b'), .Unknown, .Escape,
+        ]
+    }
+}
+
 priv fn typed(keys: Vec<KeyPress>) -> (str, u64) {
     let f = Field.new()
     for k in keys { f.press(k) }

@@ -67,7 +67,11 @@ priv fn key_at(b: [u8]) -> Option<(KeyPress, u64)> {
         }
         if b[1] == '[' || b[1] == 'O' {
             let i: u64 = 2
-            while i < b.len && !(b[i] >= 0x40 && b[i] <= 0x7e) { i += 1 }
+            while i < b.len && !(b[i] >= 0x40 && b[i] <= 0x7e) {
+                // No sequence contains a control byte: the terminal gave up on this one and sent a new key.
+                if b[i] < 0x20 || b[i] == 0x7f { return .Some((.Unknown, i)) }
+                i += 1
+            }
             if i == b.len { return .None }
             return .Some((sequence_key(b[2..i + 1]), i + 1))
         }
