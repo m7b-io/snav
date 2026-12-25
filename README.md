@@ -7,16 +7,14 @@
 <p align="center">
   <i>IDE - Zed</i>
 </p>
-<p align="center">
-  <video controls preload="metadata" src="https://github.com/user-attachments/assets/43d65503-fce5-4b78-be50-de55429a5b4b"></video>
-</p>
+
+https://github.com/user-attachments/assets/43d65503-fce5-4b78-be50-de55429a5b4b
 
 <p align="center">
   <i>Terminal - Ghostty</i>
 </p>
-<p align="center">
-  <video controls preload="metadata" src="https://github.com/user-attachments/assets/8d6067bb-777e-47f0-a273-f528ea9af823"></video>
-</p>
+
+https://github.com/user-attachments/assets/8d6067bb-777e-47f0-a273-f528ea9af823
 
 ## What is snav?
 
