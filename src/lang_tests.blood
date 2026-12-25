@@ -20,7 +20,7 @@ test "a script's language comes from its first line" {
 }
 
 test "a default scan reads sources for declarations and configuration for keys" {
-    for name in ["main.go", "x.td", "x.inc", "Rakefile", ".bashrc", "run.zsh", "index.php4"] {
+    for name in ["main.go", "x.td", "x.inc", "Rakefile", ".bashrc", "run.zsh", "index.php4", "main.blood", "x.d.mts", "x.cts", "x.pyi"] {
         std.test.assert_eq(name, Content.of(name), .Declarations)
     }
     for name in ["a.json5", "a.yml", ".env", ".env.local", ".envrc", "x.csproj", "main.tf", ".eslintrc.json"] {

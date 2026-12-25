@@ -32,7 +32,8 @@ priv fn is_word(word: [u8], lower: str) -> bool {
 }
 
 pub fn semantic_score(text: [u8]) -> i32 {
-    let rest = text
+    let line = text[skip_attributes(text, 0)..]
+    let rest = line
     let visibility: i32 = 0
     loop {
         let (word, tail) = split_word(rest)
@@ -40,28 +41,30 @@ pub fn semantic_score(text: [u8]) -> i32 {
         match lower_word(word) {
             "export" | "public" | "pub" => if visibility < PUBLIC_BONUS { visibility = PUBLIC_BONUS },
             "protected" | "internal" => if visibility < INTERNAL_BONUS { visibility = INTERNAL_BONUS },
-            "private" => if visibility == 0 { visibility = PRIVATE_PENALTY },
-            "default" | "async" | "abstract" | "final" | "sealed" | "partial" | "static" | "inline"
+            "private" | "fileprivate" | "priv" => if visibility == 0 { visibility = PRIVATE_PENALTY },
+            "default" | "async" | "abstract" | "final" | "sealed" | "partial" | "inline"
                 | "open" | "virtual" | "override" | "readonly" | "extern" | "unsafe" => (),
+            "const" if is_joined(b"const", tail[skip_blank(tail, 0)..]) && !is_word(split_word(tail).0, "enum") => (),
+            "static" if static_name(tail, 0) is .Some(_) => return visibility + CONST_SCORE,
+            _ if role_of(word).modifier => (),
+            // `public Object clone()` returns a type that reads like a keyword in lowercase.
+            _ if !role_of(word).keyword && is_method(line, 0) => return visibility + METHOD_SCORE,
             keyword => return visibility + declaration_score(keyword, tail),
         }
-        rest = tail[skip_blank(tail, 0)..]
-        if is_word(word, "pub") && rest.len > 0 && rest[0] == '(' {
-            let close = std.bytes.find_byte(rest, 0, rest.len, ')')
-            if close < rest.len { rest = rest[close + 1..] }
-        }
+        let next = tail[qualifier_end(tail, word, 0)..]
+        rest = next[skip_blank(next, 0)..]
     }
 }
 
 priv fn declaration_score(keyword: str, rest: [u8]) -> i32 {
     match keyword {
         "class" | "struct" | "interface" | "enum" | "trait" | "protocol" | "record" | "type"
-            | "typealias" | "object" => TYPE_SCORE,
+            | "typealias" | "object" | "union" | "service" | "actor" => TYPE_SCORE,
         "constructor" => CONSTRUCTOR_SCORE,
         "func" | "function" | "def" | "fn" | "fun" => function_score(keyword, rest),
         "const" => const_score(rest),
         "namespace" | "module" | "mod" | "package" | "impl" | "extension" => MODULE_SCORE,
-        "test" => FUNCTION_SCORE,
+        "test" | "macro_rules" => FUNCTION_SCORE,
         "field" | "property" => FIELD_SCORE,
         "let" | "var" | "val" => LOCAL_SCORE,
         "param" | "parameter" => PARAMETER_SCORE,

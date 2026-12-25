@@ -81,6 +81,14 @@ pub fn KeyFinder.find(mut k: KeyFinder, line: [u8], path: str, content: Content)
     if content is .Config {
         if config_key(line) is .Some(key) { return key }
     }
+    let skipped = skip_attributes(line, 0)
+    if skipped > 0 && skipped < line.len {
+        return match k.find(line[skipped..], path, content) {
+            .Text { from, to } => in_text(from.to_u64() + skipped, to.to_u64() + skipped),
+            key => key,
+        }
+    }
+    if declared_name(line) is .Some(key) { return key }
     if function_key(line) is .Some(key) { return key }
     if line.len > 0 && is_name_byte(line[0]) {
         if word_key(line) is .Some(key) { return key }
@@ -117,6 +125,119 @@ priv fn skip_blank(line: [u8], at: u64) -> u64 {
     let i = at
     while i < line.len && is_blank(line[i]) { i += 1 }
     i
+}
+
+/// The name after the modifiers and the keyword that make `line` a declaration. `.None` when it has
+/// none, or when the keyword may belong to a type, as in C's `struct page *find_page(int id)`.
+priv fn declared_name(line: [u8]) -> Option<Key> {
+    let at: u64 = 0
+    loop {
+        let end = word_end(line, at)
+        let word = line[at..end]
+        let role = role_of(word)
+        if !(role.keyword || role.modifier) { return .None }
+        if word.eq("static") { if static_name(line, end) is .Some(name) { return .Some(in_text(name.0, name.1)) } }
+        let next = gap(line, qualifier_end(line, word, end))?
+        if role.keyword && !is_joined(word, line[next..]) { return name_after(line, word, next) }
+        at = next
+    }
+}
+
+/// Whether the keyword `word` only qualifies the one `rest` starts with: `const fn`, `enum class`.
+priv fn is_joined(word: [u8], rest: [u8]) -> bool {
+    let end = word_end(rest, 0)
+    let second = rest[..end]
+    let is_pair = if word.eq("const") {
+        second.eq("fn") || second.eq("async") || second.eq("unsafe") || second.eq("safe") || second.eq("extern") || second.eq("enum")
+    } else if word.eq("enum") || word.eq("record") {
+        second.eq("class") || second.eq("struct")
+    } else if word.eq("class") {
+        second.eq("func") || second.eq("var")
+    } else {
+        word.eq("fun") && second.eq("interface")
+    }
+    // `const async = 1` and `class func:` declare the second word itself.
+    if !is_pair { return false }
+    let next = skip_ascii_space(rest, end)
+    next > end && next < rest.len && (starts_name(rest[next]) || (rest[next] == '"' && second.eq("extern")))
+}
+
+/// The name at `at`, declared by the keyword `kind`.
+priv fn name_after(line: [u8], kind: [u8], at: u64) -> Option<Key> {
+    if (kind.eq("test") || kind.eq("module")) && at < line.len && (line[at] == '"' || line[at] == '\'') {
+        let end = quoted_end(line, at)?
+        return .Some(in_text(at + 1, end - 1))
+    }
+    // Kotlin puts type parameters and a receiver before the name; `function_key` gets past them.
+    if kind.eq("fun") || kind.eq("impl") { return .None }
+    if kind.eq("namespace") || kind.eq("module") { return dotted_at(line, at) }
+    let from = at
+    // Rust's `let mut name` and Kotlin's `const val NAME`.
+    if (kind.eq("let") && std.bytes.starts_with(line[at..], "mut ")) || (kind.eq("const") && std.bytes.starts_with(line[at..], "val ")) {
+        let name = skip_ascii_space(line, at + 4)
+        if name < line.len && starts_name(line[name]) { from = name }
+    }
+    if std.bytes.starts_with(line[from..], "r#") { from += 2 }
+    let end = dollar_end(line, from)
+    // Kotlin's `val List<Int>.total: Int`.
+    if kind.eq("val") && end < line.len && line[end] == '<' {
+        let dot = angle_end(line, end)
+        if dot < line.len && line[dot] == '?' { dot += 1 }
+        if dot < line.len && line[dot] == '.' { return ident_at(line, dot + 1) }
+    }
+    let is_function = kind.eq("fn") || kind.eq("func") || kind.eq("function") || kind.eq("def")
+    let is_value = kind.eq("let") || kind.eq("var") || kind.eq("const") || kind.eq("type")
+    while !is_value && end > from && end < line.len {
+        let next = if line[end] == '.' { end + 1 } else if std.bytes.starts_with(line[end..], "::") { end + 2 } else if line[end] == ':' && kind.eq("function") { end + 1 } else { break }
+        let more = dollar_end(line, next)
+        if more == next { break }
+        from = next
+        end = more
+    }
+    if end == from || (end < line.len && (line[end] >= 0x80 || line[end] == '-')) { return .None }
+    // A C++ type: `const std::string &name()`, `const Set<int> &ids()`, `const auto [a, b] = pair()`.
+    if kind.eq("const") {
+        let after = line[skip_ascii_space(line, end)..]
+        if std.bytes.starts_with(after, "::") || std.bytes.starts_with(after, "<") || std.bytes.starts_with(after, "[") { return .None }
+    }
+    if is_function || kind.eq("let") || kind.eq("var") || kind.eq("val") || kind.eq("type") || kind.eq("macro_rules") || ends_name(line, end) { .Some(in_text(from, end)) } else { .None }
+}
+
+/// The end of the identifier at `at`, which may hold `$`, or `at` when none begins there.
+priv fn dollar_end(line: [u8], at: u64) -> u64 {
+    if at >= line.len || !(starts_name(line[at]) || line[at] == '$') { return at }
+    let end = at + 1
+    while end < line.len && (is_name_byte(line[end]) || line[end] == '$') { end += 1 }
+    end
+}
+
+/// Past the `>` that closes the `<` at `at`, or the end of the line.
+priv fn angle_end(line: [u8], at: u64) -> u64 {
+    let depth: u64 = 0
+    for i in at..line.len {
+        if line[i] == '<' { depth += 1 }
+        // Not the arrow of `F: Fn() -> T`.
+        if line[i] == '>' && line[i - 1] != '-' && line[i - 1] != '=' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    line.len
+}
+
+/// Whether what follows a name at `end` shows that it was the declared one, not a type before it.
+priv fn ends_name(line: [u8], end: u64) -> bool {
+    let next = skip_ascii_space(line, end)
+    // `struct Box<T> {`, but not `struct Box<int> make_box()`.
+    while next < line.len && line[next] == '<' { next = skip_ascii_space(line, angle_end(line, next)) }
+    if next == line.len { return true }
+    match line[next] {
+        '=' | ':' | '{' | '(' | '[' | ';' | ',' | '/' | '@' => return true,
+        _ => (),
+    }
+    let word = line[next..word_end(line, next)]
+    word.eq("extends") || word.eq("implements") || word.eq("final") || word.eq("where") || word.eq("with")
+        || word.eq("private") || word.eq("internal") || word.eq("protected") || word.eq("constructor")
 }
 
 /// The identifier right before the first `(`.
@@ -232,9 +353,7 @@ priv fn ident_at(line: [u8], at: u64) -> Option<Key> {
 
 /// An identifier that may hold `$`. With `whole`, it has to end at a word boundary.
 priv fn dollar_ident_at(line: [u8], at: u64, whole: bool) -> Option<Key> {
-    if at >= line.len || !(starts_name(line[at]) || line[at] == '$') { return .None }
-    let end = at + 1
-    while end < line.len && (is_name_byte(line[end]) || line[end] == '$') { end += 1 }
+    let end = dollar_end(line, at)
     if whole {
         while end > at && is_name_byte(line[end - 1]) == (end < line.len && is_name_byte(line[end])) { end -= 1 }
     }
