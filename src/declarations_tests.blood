@@ -6,8 +6,17 @@ test "declarations in every supported style are found" {
         "public static void Search(string query) {", "data class SearchIndex(val id: Int)", "suspend fun search() = unit",
         "export default class QueryEngine {", "pub struct GitPanel {", "pub(crate) struct GitPanel {",
         "pub fn main() void {", "test \"parses config\" {", "  func install(configPath: String) throws {}",
+        "pub extern \"C\" fn init() {", "pub(crate) unsafe extern \"system\" fn run() {", "extern \"c\" fn close(fd: i32) i32;",
+        "priv fn role_of(word: [u8]) -> Role {", "pub service Host {", "export declare const limit: number;",
+        "static LIMIT: AtomicU64 = AtomicU64::new(1);", "pub(crate) static mut NEXT: u32 = 0;", "static ref CACHE: Cache = load();",
+        "pub union Bits {", "macro_rules! check {", "private(set) var name: String", "@Published private(set) var count = 0",
+        "@objc(run:) func run() {", "@Override public String title() {", "val call = connect()", "val index by lazy {", "union Bits", "lateinit var log: Log",
+        "pub noinline fn fail() void {", "actor Store {", "static LIMIT:u32 = 10;", "val List<Int>.total: Int",
+        "@available(*, deprecated, message: \"Use load()\") func fetch() {", "public static private(set) ",
+        "@SuppressWarnings(\"a\\\"b)\") public void run() {", "static LIMIT:_Size = _Size(10);",
     ] { std.test.assert_eq(line, is_declaration(line), true) }
-    for line in ["using namespace std;", "return className;", "functional()", "public x", "", "    ", "public main("] {
+    for line in ["using namespace std;", "return className;", "functional()", "public x", "", "    ", "public main(", "extern \"C\" {", "extern \"C fn init()", "val = 3", "val any", "union bits value;", "service has stopped", "union(a, b)", "service: web", "static std::string name;",
+        "macro_rules check", "@media print {", "@Override", "private(get) var x"] {
         std.test.assert_eq(line, is_declaration(line), false)
     }
 }
@@ -23,8 +32,9 @@ test "configuration entries are found" {
 }
 
 /// Fragments that lines are made of, chosen to come close to matching.
-priv const FRAGMENTS: [str; 48] = [
-    "public", "static", "pub", "pub(crate)", "pub(", ")", "class", "func", "type", "test", "native", "data", "async",
+priv const FRAGMENTS: [str; 66] = [
+    "public", "static", "pub", "pub(crate)", "pub(", ")", "class", "func", "type", "test", "native", "data", "async", "extern", "\"C\"", "union", "val", "by", "priv", "\")\"", "\"\\\"",
+    "private", "(set)", "macro_rules", "!", "mut", "ref", "@", "@a.b", "@a(", ": ",
     "Foo", "bar_1", "List<int>", "a[0]", "x?", "(", " ", " ", " ", " ", "\t", "{", "}", ":", "=", "-", "\"", "\"k\"",
     "\"a\\\"b\"", "'k'", "'", "\\", "<", ">", "/>", "[", "]", "[[a.b]]", "export", "name", "é", "\u{a0}", "\r", ".", ",",
 ]
@@ -51,10 +61,11 @@ test "every word with a role gets past the first look at its letter" {
         "function", "fn", "fun", "final", "impl", "interface", "internal", "inline", "let", "module", "mod", "namespace", "native",
         "object", "override", "open", "pub", "public", "private", "protected", "protocol", "partial", "record", "readonly",
         "static", "struct", "sealed", "suspend", "synchronized", "strictfp", "type", "test", "trait", "typealias", "unsafe", "var",
-        "virtual",
+        "virtual", "actor", "comptime", "companion", "declare", "fileprivate", "indirect", "lateinit", "lazy", "macro_rules",
+        "mutating", "noinline", "nonisolated", "priv", "safe", "service", "threadlocal", "union", "val", "weak",
     ] {
         let b: [u8] = word
         assert can_begin(b[0]) && role_of(b) != NO_ROLE
     }
-    for b in b"bghjkqwxyz{A_" { assert !can_begin(b) }
+    for b in b"bghjkqxyz{A_" { assert !can_begin(b) }
 }

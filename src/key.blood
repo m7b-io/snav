@@ -81,6 +81,13 @@ pub fn KeyFinder.find(mut k: KeyFinder, line: [u8], path: str, content: Content)
     if content is .Config {
         if config_key(line) is .Some(key) { return key }
     }
+    let skipped = skip_attributes(line, 0)
+    if skipped > 0 && skipped < line.len {
+        return match k.find(line[skipped..], path, content) {
+            .Text { from, to } => in_text(from.to_u64() + skipped, to.to_u64() + skipped),
+            key => key,
+        }
+    }
     if declared_name(line) is .Some(key) { return key }
     if function_key(line) is .Some(key) { return key }
     if line.len > 0 && is_name_byte(line[0]) {
@@ -129,12 +136,8 @@ priv fn declared_name(line: [u8]) -> Option<Key> {
         let word = line[at..end]
         let role = role_of(word)
         if !(role.keyword || role.modifier) { return .None }
-        if word.eq("pub") && end < line.len && line[end] == '(' {
-            end = std.bytes.find_byte(line, end, line.len, ')')
-            if end == line.len { return .None }
-            end += 1
-        }
-        let next = gap(line, end)?
+        if word.eq("static") { if static_name(line, end) is .Some(name) { return .Some(in_text(name.0, name.1)) } }
+        let next = gap(line, qualifier_end(line, word, end))?
         if role.keyword && !is_joined(word, line[next..]) { return name_after(line, word, next) }
         at = next
     }
@@ -145,7 +148,7 @@ priv fn is_joined(word: [u8], rest: [u8]) -> bool {
     let end = word_end(rest, 0)
     let second = rest[..end]
     let is_pair = if word.eq("const") {
-        second.eq("fn") || second.eq("async") || second.eq("unsafe") || second.eq("extern") || second.eq("enum")
+        second.eq("fn") || second.eq("async") || second.eq("unsafe") || second.eq("safe") || second.eq("extern") || second.eq("enum")
     } else if word.eq("enum") || word.eq("record") {
         second.eq("class") || second.eq("struct")
     } else if word.eq("class") {
@@ -156,12 +159,12 @@ priv fn is_joined(word: [u8], rest: [u8]) -> bool {
     // `const async = 1` and `class func:` declare the second word itself.
     if !is_pair { return false }
     let next = skip_ascii_space(rest, end)
-    next > end && next < rest.len && starts_name(rest[next])
+    next > end && next < rest.len && (starts_name(rest[next]) || (rest[next] == '"' && second.eq("extern")))
 }
 
 /// The name at `at`, declared by the keyword `kind`.
 priv fn name_after(line: [u8], kind: [u8], at: u64) -> Option<Key> {
-    if kind.eq("test") && at < line.len && line[at] == '"' {
+    if (kind.eq("test") || kind.eq("module")) && at < line.len && (line[at] == '"' || line[at] == '\'') {
         let end = quoted_end(line, at)?
         return .Some(in_text(at + 1, end - 1))
     }
@@ -176,6 +179,12 @@ priv fn name_after(line: [u8], kind: [u8], at: u64) -> Option<Key> {
     }
     if std.bytes.starts_with(line[from..], "r#") { from += 2 }
     let end = dollar_end(line, from)
+    // Kotlin's `val List<Int>.total: Int`.
+    if kind.eq("val") && end < line.len && line[end] == '<' {
+        let dot = angle_end(line, end)
+        if dot < line.len && line[dot] == '?' { dot += 1 }
+        if dot < line.len && line[dot] == '.' { return ident_at(line, dot + 1) }
+    }
     let is_function = kind.eq("fn") || kind.eq("func") || kind.eq("function") || kind.eq("def")
     let is_value = kind.eq("let") || kind.eq("var") || kind.eq("const") || kind.eq("type")
     while !is_value && end > from && end < line.len {
@@ -191,7 +200,7 @@ priv fn name_after(line: [u8], kind: [u8], at: u64) -> Option<Key> {
         let after = line[skip_ascii_space(line, end)..]
         if std.bytes.starts_with(after, "::") || std.bytes.starts_with(after, "<") || std.bytes.starts_with(after, "[") { return .None }
     }
-    if is_function || kind.eq("let") || kind.eq("var") || kind.eq("type") || ends_name(line, end) { .Some(in_text(from, end)) } else { .None }
+    if is_function || kind.eq("let") || kind.eq("var") || kind.eq("val") || kind.eq("type") || kind.eq("macro_rules") || ends_name(line, end) { .Some(in_text(from, end)) } else { .None }
 }
 
 /// The end of the identifier at `at`, which may hold `$`, or `at` when none begins there.

@@ -1,7 +1,7 @@
 namespace snav
 
 test "types rank above constructors, functions, constants and locals" {
-    let cases: [(str, i32); 22] = [
+    let cases: [(str, i32); 35] = [
         ("const Mode = enum { fast, slow };", 460), ("test \"parses config\" {}", 340), ("object SearchIndex", 460),
         ("typealias SearchIndex = MutableMap<String, Int>", 460), ("export class A {}", 495), ("private class A {}", 445),
         ("protected internal class A {}", 480), ("func NewServer() *Server {", 410), ("def __init__(self):", 410),
@@ -9,6 +9,10 @@ test "types rank above constructors, functions, constants and locals" {
         ("const x = 1", 260), ("const run = fn () void {}", 340), ("let x = 1", 110), ("mod tests {", 220), ("name: web", 0),
         ("pub(crate) const fn size() {", 375), ("const unsafe fn size() {", 340), ("data class Index(val id: Int)", 460),
         ("suspend fun search() = unit", 340), ("const enum mode id = next;", 260),
+        ("pub extern \"C\" fn load() {}", 375), ("priv fn load() {}", 325), ("static LIMIT: u32 = 1;", 260),
+        ("pub union Bits {", 495), ("@objc private func start() {", 325), ("export declare class A {}", 495),
+        ("macro_rules! check {", 340), ("@Override public String title() {", 335),
+        ("static int parse(char *text)", 300), ("static int count;", 0), ("public Object clone() {", 335), ("private(set) var name: String", 95), ("pub const unsafe extern \"C\" fn load() {}", 375),
     ]
     for c in cases { std.test.assert_eq(c.0, semantic_score(c.0), c.1) }
 }

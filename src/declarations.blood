@@ -3,7 +3,7 @@
 /// a scan runs them on every line of a repository.
 namespace snav
 
-pub const DECLARATION_PATTERN: str = r#"^(?:\s*(?:(?:export|default|async|public|private|protected|internal|abstract|final|sealed|partial|static|inline|open|override|readonly|extern|unsafe|suspend|data|pub(?:\([^)]*\))?)\s+)*(?:func|function|type|typealias|var|const|class|interface|enum|record|def|fn|fun|struct|impl|trait|module|mod|let|object|protocol|extension|namespace|test)\b|\s*(?:(?:public|private|protected|internal|static|final|abstract|virtual|override|async|extern|unsafe|sealed|partial|readonly|synchronized|native|strictfp)\s+)+(?:[A-Za-z_][A-Za-z0-9_<>,.?\[\]]*\s+)+[A-Za-z_][A-Za-z0-9_]*\s*\()"#
+pub const DECLARATION_PATTERN: str = r#"^\s*(?:@[A-Za-z_][A-Za-z0-9_.]*(?:\((?:"(?:\\.|[^"\\])*"|[^)"])*\))?\s+)*(?:(?:(?:export|default|declare|async|(?:public|private|fileprivate|internal)(?:\(set\))?|protected|priv|abstract|final|sealed|partial|static|inline|noinline|open|override|readonly|extern(?:\s+"[^"]*")?|unsafe|safe|suspend|data|companion|lateinit|lazy|weak|mutating|nonisolated|indirect|threadlocal|comptime|pub(?:\([^)]*\))?)\s+)*(?:(?:func|function|type|typealias|var|const|class|interface|enum|record|def|fn|fun|struct|impl|trait|module|mod|let|object|protocol|extension|namespace|test)\b|(?:union|service|actor)\s+[A-Za-z_][A-Za-z0-9_.]*\s*(?:[{<:]|$)|val\s+[A-Za-z_][A-Za-z0-9_]*(?:<|\s*[.:=]|\s+by\s)|macro_rules!\s+[A-Za-z_]|static\s+(?:(?:mut|ref)\s+)?[A-Za-z_][A-Za-z0-9_]*\s*:(?:\s|[A-Za-z_&*(\[]))|(?:(?:public|private|protected|internal|static|final|abstract|virtual|override|async|extern|unsafe|sealed|partial|readonly|synchronized|native|strictfp)\s+)+(?:[A-Za-z_][A-Za-z0-9_<>,.?\[\]]*\s+)+[A-Za-z_][A-Za-z0-9_]*\s*\()"#
 
 pub const CONFIG_PATTERN: str = r#"^\s*(?:\[\[[A-Za-z0-9_.:-]+\]\]\s*$|\[[A-Za-z0-9_.:-]+\]\s*$|"(?:\\.|[^"\\])+"\s*:|'[^']+'\s*:|-\s*(?:"(?:\\.|[^"\\])+"|'[^']+'|[A-Za-z0-9_.-]+)\s*:|(?:export\s+)?[A-Za-z0-9_.-]+\s*(?::|=)|[A-Za-z0-9_.-]+(?:\s+"(?:\\.|[^"\\])+"){0,2}\s*\{|<\s*[A-Za-z_][A-Za-z0-9_.:-]*(?:\s|>|/>))"#
 
@@ -12,6 +12,8 @@ pub const CONFIG_PATTERN: str = r#"^\s*(?:\[\[[A-Za-z0-9_.:-]+\]\]\s*$|\[[A-Za-z
 priv struct Role {
     /// Introduces a declaration by itself (`func`, `class`).
     keyword: bool = false,
+    /// Such a keyword that is also a common word, so what follows has to look like a definition.
+    needs_name: bool = false,
     /// May precede such a keyword (`export`, `pub`).
     modifier: bool = false,
     /// May precede a C-style method: `public static void main(`.
@@ -20,6 +22,7 @@ priv struct Role {
 
 priv const NO_ROLE: Role = Role {}
 priv const KEYWORD: Role = Role { keyword: true }
+priv const NAMED_KEYWORD: Role = Role { keyword: true, needs_name: true }
 priv const MODIFIER: Role = Role { modifier: true }
 priv const METHOD_MODIFIER: Role = Role { method_modifier: true }
 priv const EITHER_MODIFIER: Role = Role { modifier: true, method_modifier: true }
@@ -29,22 +32,23 @@ priv fn role_of(word: [u8]) -> Role {
     if word.len < 2 || word.len > 12 { return NO_ROLE }
     // The first letter rules out nearly every line without a comparison.
     match word[0] {
-        'a' => if word.eq("async") || word.eq("abstract") { EITHER_MODIFIER } else { NO_ROLE },
-        'c' => if word.eq("const") || word.eq("class") { KEYWORD } else { NO_ROLE },
-        'd' => if word.eq("def") { KEYWORD } else if word.eq("data") || word.eq("default") { MODIFIER } else { NO_ROLE },
+        'a' => if word.eq("actor") { NAMED_KEYWORD } else if word.eq("async") || word.eq("abstract") { EITHER_MODIFIER } else { NO_ROLE },
+        'c' => if word.eq("const") || word.eq("class") { KEYWORD } else if word.eq("companion") || word.eq("comptime") { MODIFIER } else { NO_ROLE },
+        'd' => if word.eq("def") { KEYWORD } else if word.eq("default") || word.eq("declare") || word.eq("data") { MODIFIER } else { NO_ROLE },
         'e' => if word.eq("enum") || word.eq("extension") { KEYWORD } else if word.eq("export") { MODIFIER } else if word.eq("extern") { EITHER_MODIFIER } else { NO_ROLE },
-        'f' => if word.eq("func") || word.eq("function") || word.eq("fn") || word.eq("fun") { KEYWORD } else if word.eq("final") { EITHER_MODIFIER } else { NO_ROLE },
-        'i' => if word.eq("impl") || word.eq("interface") { KEYWORD } else if word.eq("internal") { EITHER_MODIFIER } else if word.eq("inline") { MODIFIER } else { NO_ROLE },
-        'l' => if word.eq("let") { KEYWORD } else { NO_ROLE },
-        'm' => if word.eq("module") || word.eq("mod") { KEYWORD } else { NO_ROLE },
-        'n' => if word.eq("namespace") { KEYWORD } else if word.eq("native") { METHOD_MODIFIER } else { NO_ROLE },
-        'o' => if word.eq("object") { KEYWORD } else if word.eq("override") { EITHER_MODIFIER } else if word.eq("open") { MODIFIER } else { NO_ROLE },
-        'p' => if word.eq("pub") { MODIFIER } else if word.eq("public") || word.eq("private") || word.eq("protected") || word.eq("partial") { EITHER_MODIFIER } else if word.eq("protocol") { KEYWORD } else { NO_ROLE },
+        'f' => if word.eq("func") || word.eq("function") || word.eq("fn") || word.eq("fun") { KEYWORD } else if word.eq("fileprivate") { MODIFIER } else if word.eq("final") { EITHER_MODIFIER } else { NO_ROLE },
+        'i' => if word.eq("interface") || word.eq("impl") { KEYWORD } else if word.eq("inline") || word.eq("indirect") { MODIFIER } else if word.eq("internal") { EITHER_MODIFIER } else { NO_ROLE },
+        'l' => if word.eq("let") { KEYWORD } else if word.eq("lateinit") || word.eq("lazy") { MODIFIER } else { NO_ROLE },
+        'm' => if word.eq("module") || word.eq("mod") { KEYWORD } else if word.eq("macro_rules") { NAMED_KEYWORD } else if word.eq("mutating") { MODIFIER } else { NO_ROLE },
+        'n' => if word.eq("namespace") { KEYWORD } else if word.eq("noinline") || word.eq("nonisolated") { MODIFIER } else if word.eq("native") { METHOD_MODIFIER } else { NO_ROLE },
+        'o' => if word.eq("object") { KEYWORD } else if word.eq("open") { MODIFIER } else if word.eq("override") { EITHER_MODIFIER } else { NO_ROLE },
+        'p' => if word.eq("protocol") { KEYWORD } else if word.eq("priv") || word.eq("pub") { MODIFIER } else if word.eq("public") || word.eq("private") || word.eq("protected") || word.eq("partial") { EITHER_MODIFIER } else { NO_ROLE },
         'r' => if word.eq("record") { KEYWORD } else if word.eq("readonly") { EITHER_MODIFIER } else { NO_ROLE },
-        's' => if word.eq("static") || word.eq("sealed") { EITHER_MODIFIER } else if word.eq("struct") { KEYWORD } else if word.eq("suspend") { MODIFIER } else if word.eq("synchronized") || word.eq("strictfp") { METHOD_MODIFIER } else { NO_ROLE },
-        't' => if word.eq("type") || word.eq("test") || word.eq("trait") || word.eq("typealias") { KEYWORD } else { NO_ROLE },
-        'u' => if word.eq("unsafe") { EITHER_MODIFIER } else { NO_ROLE },
-        'v' => if word.eq("var") { KEYWORD } else if word.eq("virtual") { METHOD_MODIFIER } else { NO_ROLE },
+        's' => if word.eq("struct") { KEYWORD } else if word.eq("service") { NAMED_KEYWORD } else if word.eq("safe") || word.eq("suspend") { MODIFIER } else if word.eq("sealed") || word.eq("static") { EITHER_MODIFIER } else if word.eq("synchronized") || word.eq("strictfp") { METHOD_MODIFIER } else { NO_ROLE },
+        't' => if word.eq("type") || word.eq("typealias") || word.eq("trait") || word.eq("test") { KEYWORD } else if word.eq("threadlocal") { MODIFIER } else { NO_ROLE },
+        'u' => if word.eq("union") { NAMED_KEYWORD } else if word.eq("unsafe") { EITHER_MODIFIER } else { NO_ROLE },
+        'v' => if word.eq("var") { KEYWORD } else if word.eq("val") { NAMED_KEYWORD } else if word.eq("virtual") { METHOD_MODIFIER } else { NO_ROLE },
+        'w' => if word.eq("weak") { MODIFIER } else { NO_ROLE },
         _ => NO_ROLE,
     }
 }
@@ -52,8 +56,8 @@ priv fn role_of(word: [u8]) -> Role {
 /// Whether a word `role_of` knows can start with `b`.
 @inline
 priv fn can_begin(b: u8) -> bool {
-    // Bits for the letters `acdefilmnoprstuv`.
-    b >= 'a' && b <= 'z' && ((0x3ef93du32 >> (b - 'a').to_u32()) & 1) == 1
+    // Bits for the letters `acdefilmnoprstuvw`.
+    b >= 'a' && b <= 'z' && ((0x7ef93du32 >> (b - 'a').to_u32()) & 1) == 1
 }
 
 /// The offset of the first non-space character at or after `at`.
@@ -94,29 +98,118 @@ priv fn is_type_byte(b: u8) -> bool {
 
 priv fn starts_name(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' }
 
+/// Past the attributes at `at`, as in `@objc(name) func`, and the blanks after them.
+pub fn skip_attributes(line: [u8], at: u64) -> u64 {
+    let from = at
+    while from + 1 < line.len && line[from] == '@' && starts_name(line[from + 1]) {
+        let end = from + 1
+        while end < line.len && (is_name_byte(line[end]) || line[end] == '.') { end += 1 }
+        if end < line.len && line[end] == '(' { end = arguments_end(line, end) }
+        let next = skip_space(line, end)
+        if next == end { return from }
+        from = next
+    }
+    from
+}
+
+/// `group_end` for the arguments of an attribute, where a string may hold a `)`.
+priv fn arguments_end(line: [u8], at: u64) -> u64 {
+    let end = at + 1
+    while end < line.len && line[end] != ')' {
+        if line[end] == '"' {
+            end += 1
+            while end < line.len && line[end] != '"' { end += if line[end] == '\\' { 2 } else { 1 } }
+        }
+        if end < line.len { end += 1 }
+    }
+    if end >= line.len || !std.bytes.is_valid_utf8(line[at..end]) { at } else { end + 1 }
+}
+
+/// Past the `)` that ends the group at `at`, or `at` when nothing ends it.
+priv fn group_end(line: [u8], at: u64) -> u64 {
+    let close = std.bytes.find_byte(line, at, line.len, ')')
+    if close == line.len || !std.bytes.is_valid_utf8(line[at..close]) { at } else { close + 1 }
+}
+
+/// Past what belongs to the modifier or keyword `word`, which ends at `end`: `pub(crate)`,
+/// `private(set)`, `extern "C"`, `macro_rules!`.
+priv fn qualifier_end(line: [u8], word: [u8], end: u64) -> u64 {
+    if end == line.len { return end }
+    if word.eq("pub") && line[end] == '(' { return group_end(line, end) }
+    if word.eq("macro_rules") && line[end] == '!' { return end + 1 }
+    if (word.eq("public") || word.eq("private") || word.eq("fileprivate") || word.eq("internal")) && std.bytes.starts_with(line[end..], "(set)") {
+        return end + 5
+    }
+    if !word.eq("extern") { return end }
+    let quote = skip_space(line, end)
+    if quote == end || quote == line.len || line[quote] != '"' { return end }
+    let close = std.bytes.find_byte(line, quote + 1, line.len, '"')
+    if close == line.len || !std.bytes.is_valid_utf8(line[quote..close]) { end } else { close + 1 }
+}
+
+/// Where the name lies in `static NAME: Type`, after a `static` that ends at `end`.
+priv fn static_name(line: [u8], end: u64) -> Option<(u64, u64)> {
+    let from = skip_space(line, end)
+    if from == end || from == line.len || !starts_name(line[from]) { return .None }
+    let to = word_end(line, from)
+    if line[from..to].eq("mut") || line[from..to].eq("ref") {
+        let next = skip_space(line, to)
+        if next > to && next < line.len && starts_name(line[next]) {
+            from = next
+            to = word_end(line, from)
+        }
+    }
+    let colon = skip_space(line, to)
+    if colon + 1 >= line.len || line[colon] != ':' { return .None }
+    // `static std::string name` has a type there.
+    let after = line[colon + 1]
+    let is_type = starts_name(after) || after == '&' || after == '*' || after == '(' || after == '['
+    if is_type || skip_space(line, colon + 1) > colon + 1 { .Some((from, to)) } else { .None }
+}
+
+/// Whether the name at `at` is defined by `word`, a keyword that needs one: `union Bits {`, but not
+/// `union bits value;`. `is_macro` when `word` had its `!`.
+priv fn defines_name(line: [u8], word: [u8], at: u64, is_macro: bool) -> bool {
+    if at == line.len || !starts_name(line[at]) { return false }
+    if word.eq("macro_rules") { return is_macro }
+    let end = word_end(line, at)
+    if word.eq("val") {
+        if end < line.len && line[end] == '<' { return true }
+        let next = skip_space(line, end)
+        if next == line.len { return false }
+        if line[next] == '.' || line[next] == ':' || line[next] == '=' { return true }
+        return next > end && std.bytes.starts_with(line[next..], "by") && skip_space(line, next + 2) > next + 2
+    }
+    while end < line.len && (is_name_byte(line[end]) || line[end] == '.') { end += 1 }
+    let next = skip_space(line, end)
+    next == line.len || line[next] == '{' || line[next] == '<' || line[next] == ':'
+}
+
 /// Whether `line` matches `DECLARATION_PATTERN`.
 pub fn is_declaration(line: [u8]) -> bool {
     let from = skip_space(line, 0)
+    if from < line.len && line[from] == '@' { from = skip_attributes(line, from) }
     if from == line.len || !can_begin(line[from]) { return false }
     let at = from
     loop {
         let end = word_end(line, at)
-        if end == at { return false }
-        let role = role_of(line[at..end])
-        if role.keyword { return is_word_edge(line, end) }
-        if !role.modifier {
+        if end == at { break }
+        let word = line[at..end]
+        let role = role_of(word)
+        if role.keyword && !role.needs_name { return is_word_edge(line, end) }
+        if !role.modifier && !role.keyword {
             // Nearly every line that gets this far ends here, at its first word.
             if at == from && !role.method_modifier { return false }
             break
         }
-        let next = end
-        if line[at..end].eq("pub") && end < line.len && line[end] == '(' {
-            let close = std.bytes.find_byte(line, end, line.len, ')')
-            if close == line.len || !std.bytes.is_valid_utf8(line[end..close]) { break }
-            next = close + 1
-        }
+        let next = qualifier_end(line, word, end)
         at = skip_space(line, next)
         if at == next { break }
+        if role.keyword {
+            if defines_name(line, word, at, next > end) { return true }
+            break
+        }
+        if word.eq("static") && static_name(line, end) is .Some(_) { return true }
     }
     is_method(line, from)
 }

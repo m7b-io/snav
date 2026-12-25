@@ -10,7 +10,7 @@ priv fn key_text(mut k: KeyFinder, text: str, path: str) -> str {
 test "every key pattern compiles" { assert KeyFinder.new().patterns.len() == KEY_PATTERNS.len() }
 
 test "the key is the name a line declares" {
-    let cases: [(str, str); 62] = [
+    let cases: [(str, str); 83] = [
         ("namespace Symfind.Core;", "Symfind.Core"),
         ("module SearchKit", "SearchKit"),
         ("inline namespace symfind::core {", "symfind::core"),
@@ -68,6 +68,27 @@ test "the key is the name a line declares" {
         ("const std::string &title() const;", "title"),
         ("const Set<int> &ids() const;", "ids"),
         ("const val LIMIT = 3", "LIMIT"),
+        ("priv fn role_of(word: [u8]) -> Role {", "role_of"),
+        ("export declare const limit: Limit<(a: 1) => 2>;", "limit"),
+        ("export declare function open(path: string): File;", "open"),
+        ("static LIMIT: AtomicU64 = AtomicU64::new(1);", "LIMIT"),
+        ("pub(crate) static mut NEXT: Id = Id(0);", "NEXT"),
+        ("pub union Bits {", "Bits"),
+        ("macro_rules! check {", "check"),
+        ("private(set) var name: String", "name"),
+        ("@Published private(set) var count = Count(0)", "count"),
+        ("@objc(run:) func start() {", "start"),
+        ("@Override public String title() {", "title"),
+        ("val call = connect()", "call"),
+        ("val List<Int>?.size: Int get() = 0", "size"),
+        ("val List<Int>.total: Int get() = sum()", "total"),
+        ("static LIMIT:Size = Size(10);", "LIMIT"),
+        ("@available(*, deprecated, message: \"Use load()\") func fetch() {", "fetch"),
+        ("declare module 'node:fs' {", "node:fs"),
+        ("actor Store {", "Store"),
+        ("pub extern \"C\" fn init() {}", "init"),
+        ("pub const unsafe extern \"C\" fn load<T>(at: *const T) {", "load"),
+        ("extern \"c\" var environ: [*:null]?[*:0]u8;", "environ"),
         ("struct Box<int> make_box()", "make_box"),
         ("struct Job<F: Fn() -> bool>(F);", "Job"),
         ("pub fn r#match(&self) {", "match"),
