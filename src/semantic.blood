@@ -42,7 +42,8 @@ pub fn semantic_score(text: [u8]) -> i32 {
             "protected" | "internal" => if visibility < INTERNAL_BONUS { visibility = INTERNAL_BONUS },
             "private" => if visibility == 0 { visibility = PRIVATE_PENALTY },
             "default" | "async" | "abstract" | "final" | "sealed" | "partial" | "static" | "inline"
-                | "open" | "virtual" | "override" | "readonly" | "extern" | "unsafe" => (),
+                | "open" | "virtual" | "override" | "readonly" | "extern" | "unsafe" | "suspend" | "data" => (),
+            "const" if is_joined(b"const", tail[skip_blank(tail, 0)..]) && !is_word(split_word(tail).0, "enum") => (),
             keyword => return visibility + declaration_score(keyword, tail),
         }
         rest = tail[skip_blank(tail, 0)..]

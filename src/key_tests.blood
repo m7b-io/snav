@@ -10,7 +10,7 @@ priv fn key_text(mut k: KeyFinder, text: str, path: str) -> str {
 test "every key pattern compiles" { assert KeyFinder.new().patterns.len() == KEY_PATTERNS.len() }
 
 test "the key is the name a line declares" {
-    let cases: [(str, str); 32] = [
+    let cases: [(str, str); 62] = [
         ("namespace Symfind.Core;", "Symfind.Core"),
         ("module SearchKit", "SearchKit"),
         ("inline namespace symfind::core {", "symfind::core"),
@@ -43,6 +43,36 @@ test "the key is the name a line declares" {
         ("export const $$store = 1", "$$store"),
         ("const (", "sample"),
         ("var", "sample"),
+        ("func Map[T, U any](in []T, f func(T) U) []U {", "Map"),
+        ("pub(crate) async fn fetch(url: &str) -> Body {", "fetch"),
+        ("pub async fn fetch<T>(url: T) -> Body {", "fetch"),
+        ("const fn size<T>() -> usize {", "size"),
+        ("pub(crate) const unsafe fn size() {", "size"),
+        ("pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {", "retain"),
+        ("pub unsafe trait HasTag {", "HasTag"),
+        ("const page = fetch(url)", "page"),
+        ("let mut page = fetch(url);", "page"),
+        ("pub const LIMIT: Size = Size(65);", "LIMIT"),
+        ("const async = require('async')", "async"),
+        ("export class Timeout extends Data.TaggedError(\"Timeout\")<{", "Timeout"),
+        ("private var name: String?", "name"),
+        ("public protocol Store: Sendable {", "Store"),
+        ("enum class Level {", "Level"),
+        ("struct Index::Nested {", "Nested"),
+        ("fn Shared.with<T, R>(s: Shared<T>, f: |T| -> R) -> R {", "with"),
+        ("test \"parses (nested) lists\" {", "parses (nested) lists"),
+        ("function M:open(path)", "open"),
+        ("fun List<Int>.total(): Int {", "total"),
+        ("struct page *find_page(int id)", "find_page"),
+        ("static const char *name_of(int id)", "name_of"),
+        ("const std::string &title() const;", "title"),
+        ("const Set<int> &ids() const;", "ids"),
+        ("const val LIMIT = 3", "LIMIT"),
+        ("struct Box<int> make_box()", "make_box"),
+        ("struct Job<F: Fn() -> bool>(F);", "Job"),
+        ("pub fn r#match(&self) {", "match"),
+        ("const auto [key, value] = split(line);", "split"),
+        ("func(b *buffer, m message) error {", "sample"),
     ]
     let k = KeyFinder.new()
     for c in cases { std.test.assert_eq(c.0, key_text(mut k, c.0, "src/sample.txt"), c.1) }

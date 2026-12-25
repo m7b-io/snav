@@ -1,12 +1,14 @@
 namespace snav
 
 test "types rank above constructors, functions, constants and locals" {
-    let cases: [(str, i32); 17] = [
+    let cases: [(str, i32); 22] = [
         ("const Mode = enum { fast, slow };", 460), ("test \"parses config\" {}", 340), ("object SearchIndex", 460),
         ("typealias SearchIndex = MutableMap<String, Int>", 460), ("export class A {}", 495), ("private class A {}", 445),
         ("protected internal class A {}", 480), ("func NewServer() *Server {", 410), ("def __init__(self):", 410),
         ("func (s *Server) Run() {", 300), ("def run(self):", 300), ("pub(crate) fn run(&self) {}", 335),
         ("const x = 1", 260), ("const run = fn () void {}", 340), ("let x = 1", 110), ("mod tests {", 220), ("name: web", 0),
+        ("pub(crate) const fn size() {", 375), ("const unsafe fn size() {", 340), ("data class Index(val id: Int)", 460),
+        ("suspend fun search() = unit", 340), ("const enum mode id = next;", 260),
     ]
     for c in cases { std.test.assert_eq(c.0, semantic_score(c.0), c.1) }
 }
