@@ -51,6 +51,28 @@ linux_sysroot() {
   printf '%s\n' "$root"
 }
 
+# Emit little-endian 16-bit words. Keep NUL bytes out of Bash variables.
+resource_words() {
+  local word bytes
+  for word in "$@"; do
+    printf -v bytes '\\%03o' "$((word & 255))" "$((word >> 8 & 255))"
+    printf '%b' "$bytes"
+  done
+}
+
+# Write the manifest directly to avoid compiling Zig's resource compiler on cold builds.
+manifest_resource() {
+  local size
+  size="$(wc -c <"$1")"
+  # A .res file begins with a null resource, then the 32-byte application manifest header.
+  # Each type and name is an ordinal (0xffff followed by its value).
+  resource_words 0 0 32 0 0xffff 0 0xffff 0 0 0 0 0 0 0 0 0
+  resource_words "$size" "$((size >> 16))" 32 0 0xffff 24 0xffff 1
+  resource_words 0 0 0x30 0x409 0 0 0 0  # movable, pure, US English
+  cat "$1"
+  head -c "$(((4 - size % 4) % 4))" /dev/zero
+}
+
 # windows_build ARCH DIR: builds DIR/snav.exe
 windows_build() {
   local code="$work/llvm-$1" flags
@@ -72,8 +94,7 @@ windows_build() {
   </application>
 </assembly>
 XML
-  echo '1 24 "snav.manifest"' >"$code/snav.rc"
-  (cd "$code" && zig rc /:auto-includes none snav.rc snav.res)
+  manifest_resource "$code/snav.manifest" >"$code/snav.res"
   zig cc -target "$1-windows-gnu" -s -Wl,--stack,8388608 -o "$2/snav.exe" "$code"/*.obj "$code/fltused.c" "$code/snav.res" \
     -lapi-ms-win-core-synch-l1-2-0 -lbcrypt -lws2_32 -luser32
 }
