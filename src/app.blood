@@ -244,9 +244,19 @@ pub fn App.admit(mut a: App, move pressed: Vec<KeyPress>) -> Vec<KeyPress> {
     now
 }
 
-/// `App.press`, first filtering for what was typed if `key` acts on the best match.
+/// Apply a pending query before moving so Enter cannot reset the selection.
 pub fn App.handle(mut a: App, key: KeyPress, now: u64) -> Request needs { std.tasks.Tasks } {
-    if is_choice(key) && a.filter_due is .Some(_) { a.filter() }
+    if a.filter_due is .Some(_) {
+        let filter = match key {
+            .Up | .Down | .PageUp | .PageDown | .Home | .End
+                | .Ctrl('p') | .Ctrl('n') | .Ctrl('u') | .Ctrl('d') => a.query != a.answered,
+            // A held choice needs the whole cache. Live scan batches can wait for the next redraw.
+            .Enter => a.is_cached || a.count() == 0 || a.query != a.answered,
+            .Ctrl(' ') => true,
+            _ => false,
+        }
+        if filter { a.filter() }
+    }
     a.press(key, now)
 }
 

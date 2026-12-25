@@ -142,6 +142,31 @@ test "Enter opens what was typed, even before the debounce" {
     provide { std.tasks.PoolTasks } { assert app.handle(.Enter, 0) == .Open { file: "/repo/c.go", line: 7, column: 3 } }
 }
 
+test "Enter opens the selection after rapid moves before the debounce" {
+    let app = app_over(Options { root: "/repo" })?
+    app.on_found(index_of([("a.go", "func FindA() {}"), ("b.go", "func FindB() {}"), ("c.go", "func FindC() {}")]), 0)
+    provide { std.tasks.PoolTasks } {
+        let _ = app.handle(.Paste("Find"), 0)
+        let _ = app.handle(.Down, 1)
+        let _ = app.handle(.Down, 2)
+        let _ = app.handle(.Up, 3)
+        assert app.place(app.cursor) == .Some(Place { path: "b.go", line: 7, column: 3 })
+        assert app.handle(.Enter, 4) == .Open { file: "/repo/b.go", line: 7, column: 3 }
+    }
+}
+
+test "Enter opens the displayed hit while new scan results are pending" {
+    let app = app_over(Options { root: "/repo" })?
+    app.on_found(index_of([("a.go", "func A() {} // Beta")]), 0)
+    provide { std.tasks.PoolTasks } {
+        let _ = app.handle(.Paste("Beta"), 0)
+        app.filter()
+        app.on_found(index_of([("b.go", "func Beta() {}")]), 1)
+        assert app.place(app.cursor) == .Some(Place { path: "a.go", line: 7, column: 3 })
+        assert app.handle(.Enter, 2) == .Open { file: "/repo/a.go", line: 7, column: 3 }
+    }
+}
+
 test "results do not depend on how fast the query was typed" {
     provide { std.tasks.PoolTasks } {
         let app = app_over(Options {})?
