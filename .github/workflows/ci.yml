@@ -29,8 +29,7 @@ jobs:
       - name: Setup mise
         uses: jdx/mise-action@1648a7812b9aeae629881980618f079932869151
         with:
-          cache: true
-          cache_key_prefix: mise-ci-${{ github.event_name == 'pull_request' && 'pr' || github.ref_name }}
+          cache: false
 
       - name: Check, lint and test
         run: mise run ci
