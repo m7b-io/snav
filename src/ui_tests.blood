@@ -28,13 +28,60 @@ test "an unfinished sequence waits for the rest" {
     input.push_str("\x1b[201~c")
     assert take_keys(mut input, false) == [.Paste("a\x1b[A b"), .Char('c')]
     input.push_str("\x1b[200~ab")
-    assert in_paste(input) && take_keys(mut input, true) == [.Paste("ab")]
+    assert take_keys(mut input, true).is_empty()
+    input.push_str("\x1b[201~")
+    assert take_keys(mut input, true) == [.Paste("ab")]
     input.push_str("\x1b[200~")
     for _ in 0u64..70_000u64 { input.push_byte('x') }
     input.push_str("\x1b[201")
     trim_paste(mut input)
     input.push_str("~")
     assert input.len() < 40_000 && take_keys(mut input, false).len() == 1
+}
+
+test "a split paste keeps its carriage return out of the keys" {
+    let paste: [u8] = b"\x1b[200~Find\r\x1b[201~"
+    for split in 2u64..paste.len {
+        let input = std.bytes.Bytes.new()
+        input.push_bytes(paste[..split])
+        assert take_keys(mut input, false).is_empty()
+        assert take_keys(mut input, true).is_empty()
+        input.push_bytes(paste[split..])
+        assert take_keys(mut input, false) == [.Paste("Find\r")]
+        input.push_str("\r")
+        assert take_keys(mut input, false) == [.Enter]
+    }
+}
+
+test "a control key ends an unfinished sequence and keeps its own meaning" {
+    for start in ["\x1b[", "\x1bO", "\x1b[1;5", "\x1b[20", "\x1b[200", "\x1b[?25"] {
+        let bytes = std.bytes.of_str("$start\x1b[200~Find\r\x1b[201~\r")
+        for split in 0u64..bytes.len() {
+            let input = std.bytes.Bytes.new()
+            input.push_bytes(bytes.view_of()[..split])
+            let keys = take_keys(mut input, false)
+            input.push_bytes(bytes.view_of()[split..])
+            keys.append_move(take_keys(mut input, false))
+            assert keys == [.Unknown, .Paste("Find\r"), .Enter]
+        }
+        for split in start.len()..bytes.len() {
+            // A pause right after ESC makes it the Escape key.
+            if split == start.len() + 1 { continue }
+            let input = std.bytes.Bytes.new()
+            input.push_bytes(bytes.view_of()[..split])
+            let keys = take_keys(mut input, true)
+            input.push_bytes(bytes.view_of()[split..])
+            keys.append_move(take_keys(mut input, false))
+            let known: Vec<KeyPress> = []
+            for k in keys { if !(k is .Unknown) { known.push(k.clone()) } }
+            assert known == [.Paste("Find\r"), .Enter]
+        }
+        let input = std.bytes.Bytes.new()
+        input.push_str("$start\r$start\x03$start\x7f$start\x1b[B$start\x1bb$start\x1b")
+        assert take_keys(mut input, true) == [
+            .Unknown, .Enter, .Unknown, .Ctrl('c'), .Unknown, .Backspace, .Unknown, .Down, .Unknown, .Alt('b'), .Unknown, .Escape,
+        ]
+    }
 }
 
 priv fn typed(keys: Vec<KeyPress>) -> (str, u64) {
@@ -140,6 +187,31 @@ test "Enter opens what was typed, even before the debounce" {
     app.on_found(three_functions(), 0)
     for c in "Gamma".chars() { let _ = app.press(.Char(c), 0) }
     provide { std.tasks.PoolTasks } { assert app.handle(.Enter, 0) == .Open { file: "/repo/c.go", line: 7, column: 3 } }
+}
+
+test "Enter opens the selection after rapid moves before the debounce" {
+    let app = app_over(Options { root: "/repo" })?
+    app.on_found(index_of([("a.go", "func FindA() {}"), ("b.go", "func FindB() {}"), ("c.go", "func FindC() {}")]), 0)
+    provide { std.tasks.PoolTasks } {
+        let _ = app.handle(.Paste("Find"), 0)
+        let _ = app.handle(.Down, 1)
+        let _ = app.handle(.Down, 2)
+        let _ = app.handle(.Up, 3)
+        assert app.place(app.cursor) == .Some(Place { path: "b.go", line: 7, column: 3 })
+        assert app.handle(.Enter, 4) == .Open { file: "/repo/b.go", line: 7, column: 3 }
+    }
+}
+
+test "Enter opens the displayed hit while new scan results are pending" {
+    let app = app_over(Options { root: "/repo" })?
+    app.on_found(index_of([("a.go", "func A() {} // Beta")]), 0)
+    provide { std.tasks.PoolTasks } {
+        let _ = app.handle(.Paste("Beta"), 0)
+        app.filter()
+        app.on_found(index_of([("b.go", "func Beta() {}")]), 1)
+        assert app.place(app.cursor) == .Some(Place { path: "a.go", line: 7, column: 3 })
+        assert app.handle(.Enter, 2) == .Open { file: "/repo/a.go", line: 7, column: 3 }
+    }
 }
 
 test "results do not depend on how fast the query was typed" {

@@ -8,7 +8,7 @@ priv const LEAVE: str = "\x1b[?2004l\x1b[?25h\x1b[?1049l"
 /// How long an `ESC` waits to turn out to be the start of a longer sequence.
 priv const ESCAPE_WAIT_MS: u64 = 25
 
-/// How long a paste may stall before its end mark is given up on.
+/// After this long without input, a standalone Ctrl-C can quit a stalled paste.
 priv const PASTE_WAIT_MS: u64 = 5_000
 
 pub struct Screen {
@@ -94,10 +94,12 @@ pub fn Screen.keys(mut s: Screen, ms: u64) -> Option<Vec<KeyPress>> needs { std.
     let wait = if pasting { std.num.max(ms, ESCAPE_WAIT_MS) } else if s.pending.is_empty() { ms } else { ESCAPE_WAIT_MS }
     let before = s.pending.len()
     if !s.read(wait) { return .None }
+    if pasting && s.quiet_ms >= PASTE_WAIT_MS && s.pending.view_of()[before..].eq("\x03") {
+        return .Some([.Ctrl('c')])
+    }
     let is_quiet = s.pending.len() == before
     s.quiet_ms = if is_quiet { s.quiet_ms + wait } else { 0 }
-    // The bytes of a slow paste must never be taken for keys.
-    let keys = take_keys(mut s.pending, is_quiet && (!pasting || s.quiet_ms >= PASTE_WAIT_MS))
+    let keys = take_keys(mut s.pending, is_quiet)
     trim_paste(mut s.pending)
     .Some(keys)
 }
