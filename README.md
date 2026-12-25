@@ -56,7 +56,7 @@ Syntax-highlighted preview currently supports:
 - YAML
 - TOML
 
-Common config and markup files such as `.env`, `.ini`, `.properties`, `.tf`, `.hcl`, and `.xml` are also indexed with heuristic key matching, but do not have the same first-class language support as the list above.
+Common config and markup files such as `.env`, `.ini`, `.properties`, `.tf`, `.hcl`, and `.xml` are also indexed with heuristic key matching, but do not have the same first-class language support as the list above. Blood sources are indexed without highlighting.
 
 ## Install
 

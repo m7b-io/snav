@@ -41,11 +41,11 @@ pub enum Content {
     Neither,
 }
 
-priv const SOURCE_EXTENSIONS: [(str, Lang); 41] = [
+priv const SOURCE_EXTENSIONS: [(str, Lang); 45] = [
     ("c", .C), ("h", .C), ("cc", .Cpp), ("cpp", .Cpp), ("cxx", .Cpp), ("hh", .Cpp), ("hpp", .Cpp),
-    ("hxx", .Cpp), ("inc", .Plain), ("def", .Plain), ("td", .Plain), ("go", .Go), ("rs", .Rust),
-    ("zig", .Zig), ("py", .Python), ("js", .JavaScript), ("jsx", .JavaScript), ("mjs", .JavaScript),
-    ("cjs", .JavaScript), ("ts", .TypeScript), ("tsx", .Tsx), ("cs", .CSharp), ("csx", .CSharp),
+    ("hxx", .Cpp), ("inc", .Plain), ("def", .Plain), ("td", .Plain), ("blood", .Plain), ("go", .Go), ("rs", .Rust),
+    ("zig", .Zig), ("py", .Python), ("pyi", .Python), ("js", .JavaScript), ("jsx", .JavaScript), ("mjs", .JavaScript),
+    ("cjs", .JavaScript), ("ts", .TypeScript), ("mts", .TypeScript), ("cts", .TypeScript), ("tsx", .Tsx), ("cs", .CSharp), ("csx", .CSharp),
     ("java", .Java), ("kt", .Kotlin), ("kts", .Kotlin), ("swift", .Swift), ("php", .Php),
     ("php4", .Php), ("php5", .Php), ("phtml", .Php), ("rb", .Ruby), ("sh", .Bash), ("bash", .Bash),
     ("zsh", .Bash), ("json", .Json), ("jsonc", .Json), ("json5", .Json), ("yaml", .Yaml),
