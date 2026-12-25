@@ -28,13 +28,29 @@ test "an unfinished sequence waits for the rest" {
     input.push_str("\x1b[201~c")
     assert take_keys(mut input, false) == [.Paste("a\x1b[A b"), .Char('c')]
     input.push_str("\x1b[200~ab")
-    assert in_paste(input) && take_keys(mut input, true) == [.Paste("ab")]
+    assert take_keys(mut input, true).is_empty()
+    input.push_str("\x1b[201~")
+    assert take_keys(mut input, true) == [.Paste("ab")]
     input.push_str("\x1b[200~")
     for _ in 0u64..70_000u64 { input.push_byte('x') }
     input.push_str("\x1b[201")
     trim_paste(mut input)
     input.push_str("~")
     assert input.len() < 40_000 && take_keys(mut input, false).len() == 1
+}
+
+test "a split paste keeps its carriage return out of the keys" {
+    let paste: [u8] = b"\x1b[200~Find\r\x1b[201~"
+    for split in 2u64..paste.len {
+        let input = std.bytes.Bytes.new()
+        input.push_bytes(paste[..split])
+        assert take_keys(mut input, false).is_empty()
+        assert take_keys(mut input, true).is_empty()
+        input.push_bytes(paste[split..])
+        assert take_keys(mut input, false) == [.Paste("Find\r")]
+        input.push_str("\r")
+        assert take_keys(mut input, false) == [.Enter]
+    }
 }
 
 priv fn typed(keys: Vec<KeyPress>) -> (str, u64) {

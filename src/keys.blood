@@ -93,8 +93,11 @@ priv fn key_at(b: [u8]) -> Option<(KeyPress, u64)> {
     .Some((if is_scalar(c) { .Char(c) } else { .Unknown }, len))
 }
 
-/// Whether `input` begins with a paste whose end has not arrived.
-pub fn in_paste(input: std.bytes.Bytes) -> bool { std.bytes.starts_with(input, PASTE_BEGIN) }
+/// A split opening marker needs the same protection as the paste body. ESC alone can mean quit.
+pub fn in_paste(input: std.bytes.Bytes) -> bool {
+    let n = std.num.min(input.len(), PASTE_BEGIN.len())
+    n > 1 && input.view_of()[..n].eq(PASTE_BEGIN[..n])
+}
 
 /// Drops the middle of a paste too long to matter, keeping its end mark recognizable.
 pub fn trim_paste(mut input: std.bytes.Bytes) {
@@ -106,9 +109,8 @@ pub fn trim_paste(mut input: std.bytes.Bytes) {
     input = kept
 }
 
-/// Takes every complete key off the front of `input`. With `flush`, no more bytes are coming, so a
-/// lone `ESC` is the Escape key, a paste ends where it is, and any other unfinished sequence is dropped.
-pub fn take_keys(mut input: std.bytes.Bytes, flush: bool) -> Vec<KeyPress> {
+/// A quiet read resolves a lone ESC and drops incomplete keys. Only the end marker finishes a paste.
+pub fn take_keys(mut input: std.bytes.Bytes, quiet: bool) -> Vec<KeyPress> {
     let out: Vec<KeyPress> = []
     while !input.is_empty() {
         match key_at(input.view_of()) {
@@ -117,8 +119,7 @@ pub fn take_keys(mut input: std.bytes.Bytes, flush: bool) -> Vec<KeyPress> {
                 input.consume(found.1)
             },
             .None => {
-                if !flush { break }
-                if in_paste(input) { out.push(.Paste(std.text.from_utf8_lossy(input.view_of()[PASTE_BEGIN.len()..]))) }
+                if !quiet || in_paste(input) { break }
                 if input.len() == 1 && input.view_of()[0] == 0x1b { out.push(.Escape) }
                 input.clear()
             },
