@@ -89,9 +89,12 @@ priv fn run_loop(
             let now = std.sys.Clock.now()
             wait = if due <= now { 0 } else { std.num.min(wait, (due - now + 999_999) / 1_000_000) }
         }
-        let .Some(keys) = screen.keys(wait) else { return }
-        for key in app.admit(keys) {
+        // What waited comes first and is redrawn, so that the next choice is again of what is on screen.
+        let keys = app.release()
+        if keys.is_empty() { keys = screen.keys(wait) ?? return }
+        for key in keys {
             changed = true
+            if !app.admit(key) { continue }
             let request = app.handle(key, std.sys.Clock.now())
             if !perform(mut app, request) { return }
         }
