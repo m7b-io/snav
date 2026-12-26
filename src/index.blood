@@ -46,7 +46,6 @@ pub struct Hit {
 /// which can be every candidate, waits until someone scrolls there.
 pub const SORTED_HITS: u64 = 256
 
-/// What a query found.
 @derive(Default)
 pub struct Results {
     /// Every match. The first `SORTED_HITS` are the best, in order. Those after them are in order only
@@ -185,7 +184,6 @@ priv fn Index.rank(ix: Index, item: u64, q: Query, path_score: Option<Score>, mu
     .Some(Hit { item: item.to_u32(), score, at_top })
 }
 
-/// Whether `key` is the file's own name without its extension.
 priv fn names_file(key: [u8], path: str) -> bool {
     let base: view str = base_name(path)
     let stem = base.len() - dot_extension(base).len()
@@ -199,7 +197,6 @@ pub fn Index.compare(ix: Index, a: Hit, b: Hit) -> Ordering {
     if by_key is .Equal { a.item.cmp(b.item) } else { by_key }
 }
 
-/// Whether two items are matches in one line.
 @inline
 priv fn Index.same_line(ix: Index, a: u64, b: u64) -> bool {
     let x = ix.items[a]

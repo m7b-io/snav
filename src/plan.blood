@@ -52,7 +52,6 @@ pub struct Listing {
     pub unreadable: bool,
 }
 
-/// Files searched in one job.
 pub const JOB_FILES: u64 = 16
 
 pub fn Plan.new(move rules: Rules) -> Plan {
@@ -76,13 +75,11 @@ priv fn Plan.add(mut p: Plan, before: Option<u32>) -> u32 {
     at
 }
 
-/// Makes `work` the job of `part`.
 priv fn Plan.offer(mut p: Plan, part: u32, move work: Work, rules: Option<u32>, config_part: u32) {
     p.parts[part.to_u64()].job = .Some(Job { part, work, rules, config_part })
     p.open += 1
 }
 
-/// Whether every job is finished.
 pub fn Plan.is_complete(p: Plan) -> bool { p.open == 0 }
 
 /// Puts `part` after `before` among the pending ones.

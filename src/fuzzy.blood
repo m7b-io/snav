@@ -118,13 +118,11 @@ priv fn score_unicode(text: [u8], q: Query) -> Option<Score> {
     if next < want.len { .None } else { .Some(finished_score(points, first, last, index, q)) }
 }
 
-/// What one matching character is worth.
 @inline
 priv fn match_points(starts_word: bool, follows_match: bool, same_case: bool) -> i32 {
     10 + (if starts_word { 8 } else { 0 }) + (if follows_match { 6 } else { 0 }) + (if same_case { 7 } else { 0 })
 }
 
-/// The score of a whole match from `first` to `last` in a text of `len` characters.
 priv fn finished_score(matched: i32, first: u64, last: u64, len: u64, q: Query) -> Score {
     let points = matched
     if len > q.lower.len() { points -= (len - q.lower.len()).to_i32() }

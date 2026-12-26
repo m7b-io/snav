@@ -1,6 +1,5 @@
 namespace snav
 
-/// An index of one candidate in a file called `name`.
 priv fn found_in(name: str) -> Index {
     let ix = Index.new()
     ix.begin_file(name, .Plain)
