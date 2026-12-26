@@ -50,6 +50,8 @@ pub struct App {
     pub is_loading: bool,
     /// Keys that wait for it.
     priv held: Vec<KeyPress>,
+    /// Whether the screen shows what the typed query found, so that a choice is of something seen.
+    pub is_shown: bool,
 
     /// When to filter next, in monotonic nanoseconds.
     pub filter_due: Option<u64>,
@@ -74,7 +76,7 @@ pub fn App.new(move options: Options, move theme: Theme) -> App {
         show_preview: options.preview, options, theme, width: 0, height: 0,
         field: Field.new(), query: Query.parse(""),
         index: Index.new(), found: Results.default(), cursor: 0, offset: 0,
-        is_cached: false, fresh: Index.new(), scan_done: false, is_loading: false, held: [],
+        is_cached: false, fresh: Index.new(), scan_done: false, is_loading: false, held: [], is_shown: false,
         filter_due: .None, reset_cursor: false, answered: Query.parse(""), answered_items: 0,
         sources: Map.new(), painted: 0, status: "", error: "", is_failed: false,
     }
@@ -219,6 +221,7 @@ priv fn App.edit(mut a: App, key: KeyPress, now: u64) {
     let after = a.field.text()
     if after == before { return }
     a.query = Query.parse(after)
+    a.is_shown = false
     a.reset_cursor = true
     a.filter_due = .Some(now + a.options.debounce_ms * 1_000_000)
 }
@@ -229,19 +232,21 @@ pub fn App.paste(mut a: App, move text: str, now: u64) { a.edit(.Paste(text), no
 /// Whether `key` acts on the candidate under the cursor.
 priv fn is_choice(key: KeyPress) -> bool { key is .Enter || key == .Ctrl(' ') }
 
-/// Which keys to handle now that `pressed` were. While the last scan's index is coming, a choice waits,
-/// and so does what follows it: only the whole index has the best match, and only a whole one can be
-/// trusted. Leaving never waits.
-pub fn App.admit(mut a: App, move pressed: Vec<KeyPress>) -> Vec<KeyPress> {
-    a.held.append_move(move pressed)
-    let now: Vec<KeyPress> = []
-    let later: Vec<KeyPress> = []
-    for key in move std.mem.take(mut a.held) {
-        if !later.is_empty() && (key is .Escape || key == .Ctrl('c')) { return [key] }
-        if !later.is_empty() || (a.is_loading && is_choice(key)) { later.push(key) } else { now.push(key) }
-    }
-    a.held = later
-    now
+/// Whether to handle `key` now. While the last scan's index is coming, a choice made before its result
+/// is on screen waits, and so does what follows it: only the whole index has the best match. A choice of
+/// what is on screen does not wait and replaces those that do. Leaving never waits.
+pub fn App.admit(mut a: App, key: KeyPress) -> bool {
+    if !a.is_loading || key is .Escape || key == .Ctrl('c') { return true }
+    let is_ready = if is_choice(key) { a.is_shown && a.held.all({ k => is_choice(k) }) } else { a.held.is_empty() }
+    if !is_ready { a.held.push(key.clone()) } else if is_choice(key) { a.held = [] }
+    is_ready
+}
+
+/// The keys that waited, once the last scan's index is whole and they can choose from all of it.
+pub fn App.release(mut a: App) -> Vec<KeyPress> needs { std.tasks.Tasks } {
+    if a.is_loading || a.held.is_empty() { return [] }
+    a.filter()
+    std.mem.take(mut a.held)
 }
 
 /// Apply a pending query before moving so Enter cannot reset the selection.
@@ -250,9 +255,8 @@ pub fn App.handle(mut a: App, key: KeyPress, now: u64) -> Request needs { std.ta
         let filter = match key {
             .Up | .Down | .PageUp | .PageDown | .Home | .End
                 | .Ctrl('p') | .Ctrl('n') | .Ctrl('u') | .Ctrl('d') => a.query != a.answered,
-            // A held choice needs the whole cache. Live scan batches can wait for the next redraw.
-            .Enter => a.is_cached || a.count() == 0 || a.query != a.answered,
-            .Ctrl(' ') => true,
+            // New results wait for the next redraw, so that a choice takes the highlighted one.
+            .Enter | .Ctrl(' ') => a.count() == 0 || a.query != a.answered,
             _ => false,
         }
         if filter { a.filter() }

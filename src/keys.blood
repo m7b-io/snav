@@ -91,7 +91,10 @@ priv fn key_at(b: [u8]) -> Option<(KeyPress, u64)> {
     if first == 0x7f { return .Some((.Backspace, 1)) }
     if first >= 0xc0 {
         let want: u64 = if first >= 0xf0 { 4 } else if first >= 0xe0 { 3 } else { 2 }
-        if b.len < want { return .None }
+        let n: u64 = 1
+        while n < b.len && n < want && (b[n] & 0xc0) == 0x80 { n += 1 }
+        // A byte that cannot continue the character begins a key of its own, which may be a paste.
+        if n == b.len && n < want { return .None }
     }
     let (c, len) = char_at(b, 0)
     .Some((if is_scalar(c) { .Char(c) } else { .Unknown }, len))
@@ -109,6 +112,8 @@ pub fn trim_paste(mut input: std.bytes.Bytes) {
     if !in_paste(input) || n <= MAX_PASTE { return }
     let kept = std.bytes.Bytes.new()
     kept.push_bytes(input.view_of()[..MAX_PASTE / 2])
+    // Without something in between, the two ends could form an end mark.
+    kept.push_byte(' ')
     kept.push_bytes(input.view_of()[n - PASTE_END.len()..])
     input = kept
 }

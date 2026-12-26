@@ -110,6 +110,7 @@ pub fn App.draw(mut a: App) -> Vec<Row> needs { std.sys.Fs } {
     let help = Row.new()
     help.put(a.theme, fit_text(HELP, a.width), Look { ink: .Muted })
     out.push(help)
+    a.is_shown = a.count() > 0 && a.query == a.answered
     out
 }
 

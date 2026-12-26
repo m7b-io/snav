@@ -92,7 +92,6 @@ test "an empty query lists everything in scan order" {
     }
 }
 
-/// All of `r.hits`, best first.
 priv fn in_order(ix: Index, r: Results) -> Vec<Hit> {
     let all = r.hits.clone()
     all.sort_unstable_by { a, b => ix.compare(a, b) }
