@@ -18,7 +18,7 @@ jobs:
   checks:
     runs-on:
       group: m7b
-      labels: m7b-linux-arm64
+      labels: m7b-linux
     timeout-minutes: 15
     steps:
       - name: Checkout

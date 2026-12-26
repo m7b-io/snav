@@ -1,0 +1,5 @@
+self-hosted-runner:
+  labels:
+    - m7b-linux
+    - m7b-linux-arm64
+    - m7b-macos-arm64
